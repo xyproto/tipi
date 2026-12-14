@@ -309,7 +309,7 @@ func (h *hasher) pointeeSig(t dwarf.Type) string {
 }
 
 func firstLine(s string) string {
-	for _, l := range strings.Split(s, "\n") {
+	for l := range strings.SplitSeq(s, "\n") {
 		if strings.Contains(l, "error") {
 			return strings.TrimSpace(l)
 		}
@@ -356,7 +356,7 @@ func includeFlags(job *HeaderJob) []string {
 				"PKG_CONFIG_LIBDIR="+job.Sysroot+"/usr/lib/pkgconfig:"+job.Sysroot+"/usr/share/pkgconfig")
 		}
 		if b, err := cmd.Output(); err == nil {
-			for _, f := range strings.Fields(string(b)) {
+			for f := range strings.FieldsSeq(string(b)) {
 				if strings.HasPrefix(f, "-I") || strings.HasPrefix(f, "-D") {
 					add(f)
 				}
@@ -366,7 +366,7 @@ func includeFlags(job *HeaderJob) []string {
 				c := exec.Command("pkg-config", "--cflags", r)
 				c.Env = cmd.Env
 				if b, err := c.Output(); err == nil {
-					for _, f := range strings.Fields(string(b)) {
+					for f := range strings.FieldsSeq(string(b)) {
 						if strings.HasPrefix(f, "-I") || strings.HasPrefix(f, "-D") {
 							add(f)
 						}
@@ -441,7 +441,7 @@ func readPC(path, dir string) ([]string, []string) {
 			case "Cflags":
 				cflags = append(cflags, strings.Fields(expand(val))...)
 			case "Requires":
-				for _, r := range strings.Split(expand(val), ",") {
+				for r := range strings.SplitSeq(expand(val), ",") {
 					fs := strings.Fields(r)
 					if len(fs) > 0 && !strings.ContainsAny(fs[0], "<>=") {
 						reqs = append(reqs, fs[0])

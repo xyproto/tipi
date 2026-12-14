@@ -20,7 +20,7 @@ type SyncDB struct {
 func parseSyncDesc(data []byte) *Package {
 	p := &Package{}
 	var key string
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		if len(line) > 2 && line[0] == '%' && line[len(line)-1] == '%' {
 			key = line[1 : len(line)-1]
 			continue

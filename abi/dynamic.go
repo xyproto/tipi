@@ -226,7 +226,7 @@ func (s *segReader) symbolCount(vals map[elf.DynTag]uint64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	for i := uint64(0); i < nbuckets; i++ {
+	for i := range nbuckets {
 		if b := uint64(s.order.Uint32(bb[i*4:])); b > last {
 			last = b
 		}
@@ -284,7 +284,7 @@ func (s *segReader) readSymbols(symtab uint64, count int, strs []byte) ([]dynSym
 		return nil, err
 	}
 	syms := make([]dynSymbol, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		b := raw[i*size:]
 		var d dynSymbol
 		d.nameOff = s.order.Uint32(b[0:])
@@ -323,7 +323,7 @@ func (s *segReader) applyVersions(vals map[elf.DynTag]uint64, syms []dynSymbol, 
 			cnt := s.order.Uint16(h[2:])
 			file := cstring(strs, uint64(s.order.Uint32(h[4:])))
 			aux := at + uint64(s.order.Uint32(h[8:]))
-			for j := uint16(0); j < cnt; j++ {
+			for range cnt {
 				a, err := s.read(aux, 16)
 				if err != nil {
 					return err

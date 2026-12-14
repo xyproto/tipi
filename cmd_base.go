@@ -82,7 +82,7 @@ func osRelease(root string) map[string]string {
 	if err != nil {
 		return out
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range strings.SplitSeq(string(data), "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if ok {
 			out[k] = strings.Trim(v, `"'`)

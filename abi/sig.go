@@ -226,7 +226,7 @@ func entryName(e *dwarf.Entry) string {
 }
 
 func (h *hasher) origin(e *dwarf.Entry) *dwarf.Entry {
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		off, ok := e.Val(dwarf.AttrSpecification).(dwarf.Offset)
 		if !ok {
 			off, ok = e.Val(dwarf.AttrAbstractOrigin).(dwarf.Offset)
@@ -341,10 +341,7 @@ func varAddr(e *dwarf.Entry) (uint64, bool) {
 		return 0, false
 	}
 	var a uint64
-	n := len(loc) - 1
-	if n > 8 {
-		n = 8
-	}
+	n := min(len(loc)-1, 8)
 	for i := n; i >= 1; i-- {
 		a = a<<8 | uint64(loc[i])
 	}

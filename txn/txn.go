@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -349,12 +350,7 @@ func (s *System) checkConflicts(plan *Plan, local *alpm.DB, leaving map[string]*
 }
 
 func inBackup(p *alpm.Package, f string) bool {
-	for _, b := range p.BackupList {
-		if b == f {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(p.BackupList, f)
 }
 
 func (s *System) overwriteOK(plan *Plan, f string) bool {
@@ -667,11 +663,11 @@ func ensureParentRecorded(p string, made *[]string) error {
 		}
 		dir = parent
 	}
-	for i := len(missing) - 1; i >= 0; i-- {
-		if err := os.Mkdir(missing[i], 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+	for _, m := range slices.Backward(missing) {
+		if err := os.Mkdir(m, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
 			return err
 		}
-		*made = append(*made, missing[i])
+		*made = append(*made, m)
 	}
 	return nil
 }
@@ -742,8 +738,8 @@ func (s *System) replaceEntry(j *journal, old, info *alpm.Package, mtree, instal
 
 func (s *System) applyUndo(undo []Undo) error {
 	var errs []string
-	for i := len(undo) - 1; i >= 0; i-- {
-		u := undo[i]
+	for _, u := range slices.Backward(undo) {
+
 		var err error
 		switch u.Old.Kind {
 		case Absent:
@@ -872,13 +868,13 @@ func (s *System) Rollback(to int, command string) (*Generation, error) {
 		return nil, err
 	}
 	j.line("begin", strconv.FormatInt(time.Now().Unix(), 10), strconv.Quote(command))
-	for i := len(changes) - 1; i >= 0; i-- {
-		c := changes[i]
+	for _, c := range slices.Backward(changes) {
+
 		j.line("pkg", string(rollbackAction(c.Action)), c.Name, c.New, c.Old)
 	}
 	seen := make(map[string]bool)
-	for i := len(undo) - 1; i >= 0; i-- {
-		p := undo[i].Path
+	for _, u := range slices.Backward(undo) {
+		p := u.Path
 		if seen[p] {
 			continue
 		}

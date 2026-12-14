@@ -131,15 +131,13 @@ func ScanAll(root string, pkgs []*alpm.Package, progress func(done, total int)) 
 	results := make(chan result)
 	workers := runtime.NumCPU()
 	var wg sync.WaitGroup
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range workers {
+		wg.Go(func() {
 			for i := range jobs {
 				p, err := ScanPackage(root, pkgs[i])
 				results <- result{i, p, err}
 			}
-		}()
+		})
 	}
 	go func() {
 		for i := range pkgs {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -235,9 +236,7 @@ func (a *app) makeHeaderTable(job *abi.HeaderJob, libs []libInfo) (*abi.SigTable
 	}
 	job.Exports = make(map[string]string)
 	for _, l := range libs {
-		for n, v := range l.exports {
-			job.Exports[n] = v
-		}
+		maps.Copy(job.Exports, l.exports)
 	}
 	start := time.Now()
 	res, err := abi.HeaderSignatures(job)

@@ -325,10 +325,8 @@ func (db *DB) interpAffected(f *abi.File, remove []string, add []*Package) bool 
 		return false
 	}
 	owner := db.owner[in.Path]
-	for _, n := range remove {
-		if n == owner {
-			return true
-		}
+	if slices.Contains(remove, owner) {
+		return true
 	}
 	for _, p := range add {
 		if p.Name == owner {

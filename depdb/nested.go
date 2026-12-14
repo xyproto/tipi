@@ -36,8 +36,8 @@ func (db *DB) findNestedRoots() {
 		db.runnable[keyOf(f)] = true
 		dir := path.Dir(p)
 		for _, suffix := range []string{"/usr/lib64", "/usr/lib", "/lib64", "/lib32", "/lib"} {
-			if strings.HasSuffix(dir, suffix) {
-				n := strings.TrimSuffix(dir, suffix)
+			if before, ok := strings.CutSuffix(dir, suffix); ok {
+				n := before
 				if n != "" && n != "/usr" && !seen[n] {
 					seen[n] = true
 					db.nested = append(db.nested, n)

@@ -89,7 +89,7 @@ func LoadConfig(root, path string) (*Config, error) {
 
 func machineArch(root string) string {
 	if data, err := os.ReadFile(filepath.Join(root, "etc", "os-release")); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
+		for line := range strings.SplitSeq(string(data), "\n") {
 			if v, ok := strings.CutPrefix(line, "VARIANT_ID="); ok {
 				switch strings.Trim(v, `"`) {
 				case "i486":

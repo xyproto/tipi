@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -235,13 +236,7 @@ func (a *app) installBuildDeps(info *srcinfo) {
 	world := local.Packages()
 	for _, d := range append(append([]string{}, info.deps...), info.makeDeps...) {
 		dep := alpm.ParseDep(d)
-		ok := false
-		for _, p := range world {
-			if dep.SatisfiedBy(p) {
-				ok = true
-				break
-			}
-		}
+		ok := slices.ContainsFunc(world, dep.SatisfiedBy)
 		if !ok {
 			missing = append(missing, d)
 		}

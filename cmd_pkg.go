@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -112,7 +113,7 @@ func (a *app) holds(c *repo.Config) map[string]bool {
 		out[n] = true
 	}
 	data, _ := os.ReadFile(a.holdsPath())
-	for _, n := range strings.Fields(string(data)) {
+	for n := range strings.FieldsSeq(string(data)) {
 		out[n] = true
 	}
 	return out
@@ -486,10 +487,8 @@ func (a *app) abiCheck(local *alpm.DB, plan *solve.Plan, files map[string]*alpm.
 }
 
 func appendUnique(list []string, s string) []string {
-	for _, x := range list {
-		if x == s {
-			return list
-		}
+	if slices.Contains(list, s) {
+		return list
 	}
 	return append(list, s)
 }
@@ -520,7 +519,7 @@ func (a *app) holdCmd(args []string, hold bool) int {
 	}
 	data, _ := os.ReadFile(a.holdsPath())
 	names := make(map[string]bool)
-	for _, n := range strings.Fields(string(data)) {
+	for n := range strings.FieldsSeq(string(data)) {
 		names[n] = true
 	}
 	for _, n := range args {

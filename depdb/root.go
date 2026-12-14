@@ -22,7 +22,7 @@ func evalInRoot(root, p string) (string, bool) {
 
 func evalWith(root, nested, p string, view linkView) (string, bool) {
 	p = path.Clean("/" + p)
-	for hops := 0; hops < 40; hops++ {
+	for range 40 {
 		parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
 		cur := "/"
 		restarted := false
@@ -96,7 +96,7 @@ func ldSoConf(root string) []string {
 				continue
 			}
 			if rest, ok := strings.CutPrefix(line, "include"); ok && (rest == "" || rest[0] == ' ' || rest[0] == '\t') {
-				for _, pattern := range strings.Fields(rest) {
+				for pattern := range strings.FieldsSeq(rest) {
 					if !strings.HasPrefix(pattern, "/") {
 						pattern = path.Join(path.Dir(file), pattern)
 					}

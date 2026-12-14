@@ -155,7 +155,7 @@ func Parse(r io.Reader) (*Control, error) {
 	}
 	c.Rsums = make([]uint32, n)
 	c.Checksums = make([][]byte, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		var rb [4]byte
 		copy(rb[4-c.RsumBytes:], data[i*rec:i*rec+c.RsumBytes])
 		c.Rsums[i] = binary.BigEndian.Uint32(rb[:])
@@ -408,7 +408,7 @@ func (z *Client) fetchRange(ctx context.Context, c *Control, rg [2]int, out *os.
 		end = c.Length - 1
 	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for range 3 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
 		if err != nil {
 			return 0, err

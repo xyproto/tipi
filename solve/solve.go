@@ -2,6 +2,7 @@ package solve
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -232,12 +233,7 @@ func (s *solver) world() []*alpm.Package {
 }
 
 func satisfied(d alpm.Dep, world []*alpm.Package) bool {
-	for _, p := range world {
-		if d.SatisfiedBy(p) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(world, d.SatisfiedBy)
 }
 
 func (s *solver) resolveDeps() {
