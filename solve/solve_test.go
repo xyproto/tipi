@@ -168,3 +168,29 @@ func TestRecursiveKeepsEssential(t *testing.T) {
 		t.Fatal("the solver does not stop")
 	}
 }
+
+func TestUnmetBeforeIsNotBlamed(t *testing.T) {
+	local := localDB(pkg("gcc-libs=16-1", "libasan"), pkg("tty-solitaire=1-1"), pkg("jq=1-1", "oniguruma"), pkg("oniguruma=6-1"))
+	plan, err := Solve(local, fakeRepos{}, &Request{Remove: []string{"tty-solitaire"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Remove) != 1 {
+		t.Fatalf("plan %+v", plan)
+	}
+	if _, err := Solve(local, fakeRepos{}, &Request{Remove: []string{"oniguruma"}}); err == nil {
+		t.Fatal("removing a needed package was allowed")
+	}
+}
+
+func TestNeededSkipsUpToDate(t *testing.T) {
+	local := localDB(pkg("jq=1-1"), pkg("sl=1-1"))
+	repos := fakeRepos{pkg("jq=1-1"), pkg("sl=2-1")}
+	plan, err := Solve(local, repos, &Request{Install: []string{"jq", "sl"}, Needed: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Install) != 1 || plan.Install[0].Pkg.Name != "sl" {
+		t.Fatalf("plan %+v", plan.Install)
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/xyproto/tipi/repo"
 	"github.com/xyproto/tipi/zsync"
 )
 
@@ -164,7 +166,11 @@ func (a *app) baseUpgrade() int {
 	}
 	cx, cancel := ctx()
 	defer cancel()
-	info, err := fetchUpgradeInfo(cx, baseURL+"/upgrade-"+platform+".txt")
+	info, err := a.fetchUpgradeInfo(cx, baseURL+"/upgrade-"+platform+".txt")
+	if errors.Is(err, errUntrusted) {
+		fmt.Fprintf(os.Stderr, "tipi: %v; nothing was changed\n", err)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tipi: could not get the upgrade information (is the network up?): %v\n", err)
 		return 1
@@ -242,7 +248,9 @@ func (a *app) baseUpgrade() int {
 	return 0
 }
 
-func fetchUpgradeInfo(cx context.Context, u string) (*upgradeInfo, error) {
+var errUntrusted = errors.New("the upgrade information is not signed by Tiny Hat")
+
+func fetchSmall(cx context.Context, u string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(cx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
@@ -256,8 +264,49 @@ func fetchUpgradeInfo(cx context.Context, u string) (*upgradeInfo, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, errors.New(resp.Status)
 	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+}
+
+func (a *app) checkUpgradeInfo(cx context.Context, dir, name string, data []byte) error {
+	sums, err := fetchSmall(cx, dir+"/SHA256SUMS")
+	if err != nil {
+		return fmt.Errorf("the release has no SHA256SUMS: %w", err)
+	}
+	sig, err := fetchSmall(cx, dir+"/SHA256SUMS.asc")
+	if err != nil {
+		return fmt.Errorf("the release has no signature (SHA256SUMS.asc): %w", err)
+	}
+	k, err := repo.NewSources(a.cfg()).Keyring()
+	if err != nil {
+		return err
+	}
+	if _, err := k.VerifyFrom(bytes.NewReader(sums), sig, "tinyhat.gpg", "tinyhat-upgrade"); err != nil {
+		return fmt.Errorf("SHA256SUMS: %w", err)
+	}
+	sum := sha256.Sum256(data)
+	want := hex.EncodeToString(sum[:])
+	for line := range strings.SplitSeq(string(sums), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == name {
+			if f[0] == want {
+				return nil
+			}
+			return fmt.Errorf("%s does not match the signed SHA256SUMS", name)
+		}
+	}
+	return fmt.Errorf("%s is not in the signed SHA256SUMS", name)
+}
+
+func (a *app) fetchUpgradeInfo(cx context.Context, u string) (*upgradeInfo, error) {
+	data, err := fetchSmall(cx, u)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.checkUpgradeInfo(cx, u[:strings.LastIndex(u, "/")], u[strings.LastIndex(u, "/")+1:], data); err != nil {
+		return nil, fmt.Errorf("%w: %w", errUntrusted, err)
+	}
 	info := &upgradeInfo{}
-	sc := bufio.NewScanner(io.LimitReader(resp.Body, 1<<16))
+	sc := bufio.NewScanner(bytes.NewReader(data))
 	for sc.Scan() {
 		k, v, _ := strings.Cut(sc.Text(), "=")
 		switch k {

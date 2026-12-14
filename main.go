@@ -41,6 +41,10 @@ Queries:
   why NAME|SONAME|PATH  which files use it, and how many symbols
   breaks NAME...        what would stop working if the packages were removed
   check [NAME...]       find files whose libraries, symbols or interpreter are missing
+  keys                   list the trusted keys and the repositories they are trusted for
+  key add REPO FPR|FILE  trust a key (fetched by its full fingerprint) for one repository only
+  key remove FPR         stop trusting a key added with tipi key add
+  reconcile [OLD_UPPER]  after a base upgrade: reinstall, remove and hold again what was changed before it
   abisig PKGDIR NAME    write the function signature table of the libraries in PKGDIR (for makep);
                         --headers makes it from the installed headers instead of debug info
   abidiff OLD NEW       compare two signature tables
@@ -56,6 +60,7 @@ Options:
   -y, --yes      do not ask before changing anything
   -n, --dry-run  show the plan and stop
   --asdeps       mark installed packages as dependencies
+  --needed       skip named packages that are installed and up to date
   --nodeps       skip dependency resolution (the ABI check still runs)
   --ignore-abi   apply a plan even when the ABI check finds breakage
   --overwrite GLOB  allow overwriting files that belong to no package
@@ -70,6 +75,7 @@ type app struct {
 	yes       bool
 	dryRun    bool
 	asDeps    bool
+	needed    bool
 	noDeps    bool
 	ignoreABI bool
 	noScripts bool
@@ -136,6 +142,8 @@ func main() {
 			a.dryRun = true
 		case "--asdeps":
 			a.asDeps = true
+		case "--needed":
+			a.needed = true
 		case "--nodeps":
 			a.noDeps = true
 		case "--ignore-abi":
@@ -234,6 +242,12 @@ func main() {
 		rc = a.buildCmd(rest)
 	case "zsyncmake":
 		rc = a.zsyncmakeCmd(rest)
+	case "keys":
+		rc = a.keysCmd()
+	case "key":
+		rc = a.keyCmd(rest)
+	case "reconcile":
+		rc = a.reconcileCmd(rest)
 	case "abisig":
 		rc = a.abisigCmd(rest)
 	case "abidiff":
@@ -618,7 +632,7 @@ func (a *app) breaks(args []string) int {
 }
 
 func (a *app) check(args []string) int {
-	db := a.deps()
+	db := a.depsDB(a.alpm())
 	for _, name := range args {
 		if db.Package(name) == nil {
 			fail("%s is not in the dependency database (is it installed? run tipi scan)", name)

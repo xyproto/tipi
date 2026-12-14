@@ -173,7 +173,19 @@ func (a *app) installCmd(args []string) int {
 		req.Install = append(req.Install, arg)
 	}
 	src := a.sources(c, false)
+	req.Needed = a.needed
 	req.Holds = a.holds(c)
+	user := a.userHolds()
+	for _, n := range req.Install {
+		if req.Holds[n] && !user[n] {
+			delete(req.Holds, n)
+		}
+	}
+	for _, f := range req.Files {
+		if req.Holds[f.Info.Name] && !user[f.Info.Name] {
+			delete(req.Holds, f.Info.Name)
+		}
+	}
 	return a.execute(c, src, req, "install "+strings.Join(args, " "))
 }
 
@@ -187,7 +199,7 @@ func (a *app) verifyLocalFile(c *repo.Config, path string) {
 		fmt.Fprintf(os.Stderr, "tipi: warning: %s has a signature, but there is no keyring to check it with\n", path)
 		return
 	}
-	who, err := k.VerifyFile(path, sig)
+	who, err := k.VerifyFile(path, sig, "")
 	if err != nil {
 		fail("%v", err)
 	}
@@ -517,11 +529,7 @@ func (a *app) holdCmd(args []string, hold bool) int {
 	if len(args) == 0 {
 		fail("usage: tipi hold|unhold NAME...")
 	}
-	data, _ := os.ReadFile(a.holdsPath())
-	names := make(map[string]bool)
-	for n := range strings.FieldsSeq(string(data)) {
-		names[n] = true
-	}
+	names := a.userHolds()
 	for _, n := range args {
 		if hold {
 			names[n] = true
@@ -533,19 +541,37 @@ func (a *app) holdCmd(args []string, hold bool) int {
 	return a.holdsCmd()
 }
 
+func (a *app) userHolds() map[string]bool {
+	out := make(map[string]bool)
+	data, _ := os.ReadFile(a.holdsPath())
+	for n := range strings.FieldsSeq(string(data)) {
+		out[n] = true
+	}
+	return out
+}
+
 func (a *app) holdsCmd() int {
 	c := a.cfg()
-	h := a.holds(c)
+	user := a.userHolds()
 	var list []string
-	for n := range h {
+	for n := range user {
 		list = append(list, n)
 	}
 	sort.Strings(list)
+	ignored := 0
+	for _, n := range c.IgnorePkg {
+		if !user[n] {
+			ignored++
+		}
+	}
 	if len(list) == 0 {
 		fmt.Println("No packages are held.")
-		return 0
+	} else {
+		fmt.Println("Held: " + strings.Join(list, " "))
 	}
-	fmt.Println("Held: " + strings.Join(list, " "))
+	if ignored > 0 {
+		fmt.Printf("%d more are held by IgnorePkg in pacman.conf.\n", ignored)
+	}
 	return 0
 }
 

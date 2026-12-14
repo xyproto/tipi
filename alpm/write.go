@@ -147,3 +147,10 @@ func ReadLocalEntry(dir string) (*Package, error) {
 	}
 	return p, p.LoadFiles()
 }
+
+func (p *Package) WriteDesc() error {
+	if p.dir == "" {
+		return os.ErrNotExist
+	}
+	return writeAtomic(filepath.Join(p.dir, "desc"), []byte(p.DescText()), 0o644)
+}

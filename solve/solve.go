@@ -23,6 +23,7 @@ type Request struct {
 	Recursive bool
 	Cascade   bool
 	AsDeps    bool
+	Needed    bool
 	Holds     map[string]bool
 	HoldPkg   []string
 	NoDeps    bool
@@ -79,13 +80,23 @@ func Solve(local *alpm.DB, repos Repos, req *Request) (*Plan, error) {
 		}
 		s.remove(p, "requested")
 	}
+	upToDate := func(p *alpm.Package) bool {
+		old := local.Get(p.Name)
+		return req.Needed && old != nil && old.Version == p.Version
+	}
 	for _, f := range req.Files {
+		if upToDate(f.Info) {
+			continue
+		}
 		s.add(&Item{Pkg: f.Info, File: f, Why: "requested"}, true)
 	}
 	for _, t := range req.Install {
 		p := s.find(t)
 		if p == nil {
 			s.problems = append(s.problems, fmt.Sprintf("no package or provider named %s", t))
+			continue
+		}
+		if upToDate(p) {
 			continue
 		}
 		if req.Holds[p.Name] && local.Get(p.Name) != nil {
@@ -184,6 +195,14 @@ func (s *solver) remove(p *alpm.Package, why string) bool {
 }
 
 func (s *solver) sysupgrade() {
+	var held, names []string
+	defer func() {
+		if len(held) > 5 {
+			s.plan.Notes = append(s.plan.Notes, fmt.Sprintf("%d held packages have newer versions (%s, ...); tipi holds lists the holds", len(held), strings.Join(names[:3], ", ")))
+			return
+		}
+		s.plan.Notes = append(s.plan.Notes, held...)
+	}()
 	for _, p := range s.local.Packages() {
 		if s.planned[p.Name] != nil || s.removed[p.Name] != nil {
 			continue
@@ -197,7 +216,8 @@ func (s *solver) sysupgrade() {
 			continue
 		}
 		if s.req.Holds[p.Name] {
-			s.plan.Notes = append(s.plan.Notes, fmt.Sprintf("%s is held at %s (%s is available)", p.Name, p.Version, cand.Version))
+			names = append(names, p.Name)
+			held = append(held, fmt.Sprintf("%s is held at %s (%s is available)", p.Name, p.Version, cand.Version))
 			continue
 		}
 		s.add(&Item{Pkg: cand, Why: "upgrade from " + p.Version}, false)
@@ -342,6 +362,7 @@ func (s *solver) recursive() {
 }
 
 func (s *solver) checkRemovals() {
+	before := s.local.Packages()
 	for changed := true; changed; {
 		changed = false
 		world := s.world()
@@ -349,6 +370,9 @@ func (s *solver) checkRemovals() {
 			for _, ds := range q.Depends {
 				d := alpm.ParseDep(ds)
 				if satisfied(d, world) {
+					continue
+				}
+				if s.planned[q.Name] == nil && !satisfied(d, before) {
 					continue
 				}
 				if s.planned[q.Name] != nil && !s.req.NoDeps {

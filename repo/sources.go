@@ -1,10 +1,12 @@
 package repo
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,11 +16,12 @@ import (
 )
 
 type Sources struct {
-	Config  *Config
-	DBs     []*alpm.SyncDB
-	Fetcher *Fetcher
-	keyring *Keyring
-	Missing []string
+	Config    *Config
+	DBs       []*alpm.SyncDB
+	Fetcher   *Fetcher
+	keyring   *Keyring
+	refreshed bool
+	Missing   []string
 }
 
 func NewSources(c *Config) *Sources {
@@ -80,7 +83,7 @@ func (s *Sources) verifyDB(ctx context.Context, r *Repo) error {
 	if err != nil {
 		return err
 	}
-	if _, err := k.VerifyFile(s.dbPath(r.Name), sig); err != nil {
+	if _, err := k.VerifyFile(s.dbPath(r.Name), sig, r.Name); err != nil {
 		os.Remove(s.dbPath(r.Name))
 		return err
 	}
@@ -111,6 +114,9 @@ func (s *Sources) Keyring() (*Keyring, error) {
 	dirs := []string{s.Config.hostOrOuter("/usr/share/pacman/keyrings")}
 	k, err := LoadKeyring(dirs...)
 	if err != nil {
+		return nil, err
+	}
+	if err := k.LoadRepoKeys(s.Config.host(KeyDir)); err != nil {
 		return nil, err
 	}
 	s.keyring = k
@@ -273,8 +279,14 @@ func (s *Sources) verify(ctx context.Context, downloads []Download) error {
 				return err
 			}
 		}
-		if _, err := k.VerifyFile(d.Path, raw); err != nil {
-			return err
+		if _, err := k.VerifyFile(d.Path, raw, d.Pkg.Repo); err != nil {
+			var ue *UnknownKeyError
+			if !errors.As(err, &ue) || !s.RefreshKeyring(ctx) {
+				return err
+			}
+			if _, err := k.VerifyFile(d.Path, raw, d.Pkg.Repo); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -307,4 +319,95 @@ func (s *Sources) All() []*alpm.Package {
 		}
 	}
 	return out
+}
+
+const KeyDir = "/etc/tipi/keys"
+
+func (s *Sources) RefreshKeyring(ctx context.Context) bool {
+	if s.refreshed {
+		return false
+	}
+	s.refreshed = true
+	k, err := s.Keyring()
+	if err != nil {
+		return false
+	}
+	local, err := alpm.Open(s.Config.Root)
+	if err != nil {
+		return false
+	}
+	added := false
+	for _, db := range s.DBs {
+		for _, p := range db.Packages() {
+			if !strings.HasSuffix(p.Name, "-keyring") {
+				continue
+			}
+			have := local.Get(p.Name)
+			if have == nil || alpm.Vercmp(p.Version, have.Version) <= 0 {
+				continue
+			}
+			if s.addKeyringPackage(ctx, k, p) {
+				fmt.Fprintf(os.Stderr, "tipi: using the keys of %s %s (%s is installed)\n", p.Name, p.Version, have.Version)
+				added = true
+			}
+		}
+	}
+	return added
+}
+
+func (s *Sources) addKeyringPackage(ctx context.Context, k *Keyring, p *alpm.Package) bool {
+	r := s.repoOf(p.Repo)
+	if r == nil {
+		return false
+	}
+	d := s.Plan([]*alpm.Package{p})[0]
+	if !d.Cache {
+		var urls []string
+		for _, srv := range r.Servers {
+			urls = append(urls, strings.TrimSuffix(srv, "/")+"/"+p.Filename)
+		}
+		if err := s.Fetcher.Get(ctx, Request{URLs: urls, Dest: d.Path, Size: p.CSize, SHA256: p.SHA256, Label: p.Filename}); err != nil {
+			return false
+		}
+	}
+	sigs, err := alpm.ReadSignatures(s.dbPath(p.Repo), map[string]bool{p.Name: true})
+	if err != nil {
+		return false
+	}
+	raw, err := base64.StdEncoding.DecodeString(sigs[p.Name])
+	if err != nil || len(raw) == 0 {
+		if raw, err = s.fetchSig(ctx, r, d); err != nil {
+			return false
+		}
+	}
+	if _, err := k.VerifyFile(d.Path, raw, p.Repo); err != nil {
+		return false
+	}
+	pf := &alpm.PkgFile{Path: d.Path}
+	files := make(map[string][]byte)
+	err = pf.Walk(func(h *tar.Header, rd io.Reader) error {
+		name := strings.TrimPrefix(h.Name, "./")
+		if h.Typeflag == tar.TypeReg && strings.HasPrefix(name, "usr/share/pacman/keyrings/") {
+			data, err := io.ReadAll(rd)
+			if err != nil {
+				return err
+			}
+			files[filepath.Base(name)] = data
+		}
+		return nil
+	}, false)
+	if err != nil {
+		return false
+	}
+	added := false
+	for name, data := range files {
+		base, ok := strings.CutSuffix(name, ".gpg")
+		if !ok {
+			continue
+		}
+		if k.AddDistro(p.Name+" "+p.Version, data, parseList(files[base+"-trusted"]), parseList(files[base+"-revoked"])) == nil {
+			added = true
+		}
+	}
+	return added
 }
