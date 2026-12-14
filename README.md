@@ -19,6 +19,8 @@ For a static 32-bit build without SSE:
     tipi downgrade NAME=VERSION     from the cache or the Arch archive; the package is then held
     tipi hold|unhold NAME...
     tipi generations | rollback [N] | recover
+    tipi reconcile                  after the first start of a new base: restore what was changed before it
+    tipi keys | key add REPO FPR | key remove FPR
     tipi build [DIR] [--on HOST] [--install]   TINYBUILD (makep) or PKGBUILD (makepkg)
     tipi search WORD... | list | info | files | owner
     tipi needs FILE | why NAME | breaks NAME | check | scan
