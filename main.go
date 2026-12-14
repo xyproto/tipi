@@ -15,7 +15,7 @@ import (
 	"github.com/xyproto/tipi/depdb"
 )
 
-const version = "0.2.0"
+const version = "0.3.0"
 
 const usage = `tipi ` + version + ` - the Tiny Hat package manager
 
