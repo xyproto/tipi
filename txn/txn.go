@@ -30,6 +30,8 @@ type System struct {
 	NoScripts       bool
 	NoHooks         bool
 	Log             io.Writer
+	Progress        func(action, name string, i, n int, frac float64)
+	LockWait        time.Duration
 	root            bool
 	journalCrash    bool
 }
@@ -67,8 +69,21 @@ func (s *System) Lock() (func(), error) {
 		return nil, err
 	}
 	f, err := os.OpenFile(s.lockPath(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if errors.Is(err, fs.ErrExist) {
-		return nil, ErrLocked
+	deadline := time.Now().Add(s.LockWait)
+	told := false
+	for errors.Is(err, fs.ErrExist) {
+		if s.staleLock() {
+			os.Remove(s.lockPath())
+		} else if time.Now().After(deadline) {
+			return nil, ErrLocked
+		} else {
+			if !told {
+				s.logf(":: waiting for another package operation to finish...")
+				told = true
+			}
+			time.Sleep(time.Second)
+		}
+		f, err = os.OpenFile(s.lockPath(), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	}
 	if err != nil {
 		return nil, err
@@ -78,12 +93,45 @@ func (s *System) Lock() (func(), error) {
 	return func() { os.Remove(s.lockPath()) }, nil
 }
 
+func (s *System) staleLock() bool {
+	data, err := os.ReadFile(s.lockPath())
+	if err != nil {
+		return false
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return false
+	}
+	_, err = os.Stat(filepath.Join("/proc", strconv.Itoa(pid)))
+	return errors.Is(err, fs.ErrNotExist)
+}
+
+func (s *System) step(action, name string, i, n int, frac float64) {
+	if s.Progress != nil {
+		s.Progress(action, name, i, n, frac)
+	}
+}
+
+func action(in *Install) string {
+	if in.old == nil {
+		return "installing"
+	}
+	switch c := alpm.Vercmp(in.File.Info.Version, in.old.Version); {
+	case c > 0:
+		return "upgrading"
+	case c < 0:
+		return "downgrading"
+	}
+	return "reinstalling"
+}
+
 type Install struct {
 	File   *alpm.PkgFile
 	Reason int
 	old    *alpm.Package
 	files  []string
 	sums   map[string]string
+	step   func(float64)
 }
 
 type Plan struct {
@@ -211,15 +259,22 @@ func (s *System) Apply(plan *Plan) (*Generation, error) {
 		}
 		return nil, fmt.Errorf("%w (nothing was changed)", err)
 	}
+	total := len(plan.Remove) + len(plan.Install)
+	for i, p := range plan.Remove {
+		s.step("removing", p.Name, i+1, total, 0)
+	}
 	if err := s.removeFiles(j, plan, leaving); err != nil {
 		return fail(err)
 	}
-	for _, p := range plan.Remove {
+	for i, p := range plan.Remove {
 		if err := s.replaceEntry(j, p, nil, nil, nil); err != nil {
 			return fail(err)
 		}
+		s.step("removing", p.Name, i+1, total, 1)
 	}
-	for _, in := range plan.Install {
+	for i, in := range plan.Install {
+		in.step = func(frac float64) { s.step(action(in), in.File.Info.Name, len(plan.Remove)+i+1, total, frac) }
+		in.step(0)
 		if !plan.DBOnly {
 			if err := s.extract(j, in); err != nil {
 				return fail(fmt.Errorf("%s: %w", in.File.Info.Name, err))
@@ -240,6 +295,7 @@ func (s *System) Apply(plan *Plan) (*Generation, error) {
 		if err := s.replaceEntry(j, in.old, &info, in.File.Mtree, in.File.Install); err != nil {
 			return fail(err)
 		}
+		in.step(1)
 	}
 	syncFS(s.Root)
 	j.line("commit")
@@ -512,7 +568,11 @@ func (s *System) extract(j *journal, in *Install) error {
 			}
 		}
 	}
+	seen, every := 0, max(1, len(in.files)/50)
 	err := in.File.Walk(func(h *tar.Header, r io.Reader) error {
+		if seen++; in.step != nil && seen%every == 0 && seen < len(in.files) {
+			in.step(float64(seen) / float64(len(in.files)))
+		}
 		name := strings.TrimPrefix(h.Name, "./")
 		clean := strings.TrimSuffix(name, "/")
 		final := s.host(clean)

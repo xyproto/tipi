@@ -145,9 +145,6 @@ func (a *app) baseDir() (string, string, error) {
 func (a *app) baseUpgrade() int {
 	dir, base, err := a.baseDir()
 	if err != nil {
-		if !a.base {
-			return 0
-		}
 		fmt.Fprintf(os.Stderr, "tipi: %v\n", err)
 		return 1
 	}
@@ -244,7 +241,7 @@ func (a *app) baseUpgrade() int {
 		fail("%v", err)
 	}
 	cleanupBase(dir)
-	fmt.Printf("Tiny Hat %s is ready. Restart to start it. The current version stays available under Boot options (or tipi rollback --base).\n", info.version)
+	fmt.Printf("Tiny Hat %s is ready. Restart to start it. The current version stays available under Boot options (or tipi distrollback).\n", info.version)
 	return 0
 }
 
@@ -387,7 +384,7 @@ func cleanupBase(dir string) {
 		if n == cur || n == prev || n == "current" || n == "previous" {
 			continue
 		}
-		if strings.HasSuffix(n, ".sfs") || strings.HasSuffix(n, ".part") || strings.HasSuffix(n, ".zsync") {
+		if strings.HasSuffix(n, ".erofs") || strings.HasSuffix(n, ".part") || strings.HasSuffix(n, ".zsync") {
 			os.Remove(filepath.Join(dir, n))
 		}
 	}
@@ -413,7 +410,7 @@ func (a *app) baseRollback() int {
 	if prev == "" {
 		fmt.Println("Restart to start the version on the memory stick, without upgrades.")
 	} else {
-		fmt.Printf("Restart to start %s (the version before the last upgrade).\n", strings.TrimSuffix(prev, "-layer.sfs"))
+		fmt.Printf("Restart to start %s (the version before the last upgrade).\n", strings.TrimSuffix(prev, "-layer.erofs"))
 	}
 	return 0
 }

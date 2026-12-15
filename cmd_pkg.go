@@ -8,12 +8,14 @@ import (
 	"github.com/xyproto/tipi/abi"
 	"io/fs"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/xyproto/tipi/alpm"
@@ -28,6 +30,10 @@ func (a *app) sys() *txn.System {
 	s.NoScripts = a.noScripts
 	s.NoHooks = a.noHooks
 	s.KeepGenerations = a.keep
+	s.LockWait = 10 * time.Minute
+	if !a.quiet {
+		s.Progress = (&stepper{color: a.color(), tty: isTerminal(os.Stdout)}).Step
+	}
 	return s
 }
 
@@ -86,7 +92,18 @@ func (a *app) runUpdate(src *repo.Sources) bool {
 	c, cancel := ctx()
 	defer cancel()
 	ok := true
-	for _, r := range src.Update(c) {
+	var m *meter
+	if a.bars() {
+		fmt.Println(":: Synchronizing package databases...")
+		m = newMeter(len(src.Config.Repos), 0, a.color())
+		src.Fetcher.Watch = m.Watch
+	}
+	results := src.Update(c)
+	if m != nil {
+		m.Close()
+		src.Fetcher.Watch = nil
+	}
+	for _, r := range results {
 		switch {
 		case r.Err != nil:
 			fmt.Fprintf(os.Stderr, "tipi: %s: %v\n", r.Repo, r.Err)
@@ -160,19 +177,74 @@ func (a *app) installCmd(args []string) int {
 	}
 	c := a.cfg()
 	req := &solve.Request{AsDeps: a.asDeps, NoDeps: a.noDeps, HoldPkg: c.HoldPkg, Force: a.force}
+	var names, apks, tbs []string
 	for _, arg := range args {
-		if isPkgFile(arg) {
+		switch {
+		case isPkgFile(arg):
 			pf, err := alpm.OpenPkgFile(arg)
 			if err != nil {
 				fail("%v", err)
 			}
 			a.verifyLocalFile(c, arg)
 			req.Files = append(req.Files, pf)
-			continue
+		case strings.HasPrefix(arg, "alpine/"):
+			apks = append(apks, strings.TrimPrefix(arg, "alpine/"))
+		case strings.HasPrefix(arg, "arch/"):
+			names = append(names, strings.TrimPrefix(arg, "arch/"))
+		case !a.inSource && a.tinybuildDir(arg) != "":
+			tbs = append(tbs, arg)
+		default:
+			names = append(names, arg)
 		}
-		req.Install = append(req.Install, arg)
+	}
+	rc := 0
+	if len(names) > 0 || len(req.Files) > 0 {
+		rc = a.installFromRepos(c, req, names, &apks)
+	}
+	if rc == 0 {
+		rc = a.buildTinybuilds(tbs)
+	}
+	if rc == 0 {
+		rc = a.alpineAdd(apks)
+	}
+	return rc
+}
+
+func (a *app) installFromRepos(c *repo.Config, req *solve.Request, names []string, apks *[]string) int {
+	if len(names) > 0 {
+		if _, err := os.Stat(a.host(filepath.Join(c.DBPath, "sync"))); err != nil && a.root == "/" {
+			a.needOnline()
+		}
 	}
 	src := a.sources(c, false)
+	var missing []string
+	for _, n := range names {
+		if src.Get(n) != nil || len(src.Providers(alpm.ParseDep(n))) > 0 || a.localDB().Get(n) != nil {
+			req.Install = append(req.Install, n)
+			continue
+		}
+		if a.alpineHas(n) {
+			*apks = append(*apks, n)
+			continue
+		}
+		missing = append(missing, n)
+	}
+	if len(missing) > 0 {
+		if is32x86(c.Arch) && !a.inSource {
+			fmt.Printf("%s: not in the package repositories for this computer; it can be built from source.\n", strings.Join(missing, ", "))
+			if rc := a.sourceBuild(missing, false, false); rc != 0 {
+				return rc
+			}
+		} else {
+			for _, n := range missing {
+				fmt.Fprintf(os.Stderr, "tipi: there is no package named %s (tipi search %s; tipi build %s builds it from the AUR)\n", n, n, n)
+			}
+			return 1
+		}
+	}
+	if len(req.Install) == 0 && len(req.Files) == 0 {
+		return 0
+	}
 	req.Needed = a.needed
 	req.Holds = a.holds(c)
 	user := a.userHolds()
@@ -186,7 +258,15 @@ func (a *app) installCmd(args []string) int {
 			delete(req.Holds, f.Info.Name)
 		}
 	}
-	return a.execute(c, src, req, "install "+strings.Join(args, " "))
+	return a.execute(c, src, req, "install "+strings.Join(append(append([]string{}, names...), fileNames(req.Files)...), " "))
+}
+
+func fileNames(files []*alpm.PkgFile) []string {
+	var out []string
+	for _, f := range files {
+		out = append(out, f.Info.Name)
+	}
+	return out
 }
 
 func (a *app) verifyLocalFile(c *repo.Config, path string) {
@@ -213,8 +293,29 @@ func (a *app) removeCmd(args []string) int {
 		fail("usage: tipi remove NAME...")
 	}
 	c := a.cfg()
-	req := &solve.Request{Remove: args, Recursive: a.recursive, Cascade: a.cascade, HoldPkg: c.HoldPkg, Force: a.force}
-	return a.execute(c, emptySources{}, req, "remove "+strings.Join(args, " "))
+	local := a.localDB()
+	var names, apks []string
+	for _, arg := range args {
+		switch {
+		case strings.HasPrefix(arg, "alpine/"):
+			apks = append(apks, strings.TrimPrefix(arg, "alpine/"))
+		case strings.HasPrefix(arg, "arch/"):
+			names = append(names, strings.TrimPrefix(arg, "arch/"))
+		case local.Get(arg) == nil && a.alpineInstalled(arg):
+			apks = append(apks, arg)
+		default:
+			names = append(names, arg)
+		}
+	}
+	rc := 0
+	if len(names) > 0 {
+		req := &solve.Request{Remove: names, Recursive: a.recursive, Cascade: a.cascade, HoldPkg: c.HoldPkg, Force: a.force}
+		rc = a.execute(c, emptySources{}, req, "remove "+strings.Join(names, " "))
+	}
+	if r := a.alpineDel(apks); r != 0 {
+		rc = r
+	}
+	return rc
 }
 
 type emptySources struct{}
@@ -223,27 +324,54 @@ func (emptySources) Get(string) *alpm.Package           { return nil }
 func (emptySources) Providers(alpm.Dep) []*alpm.Package { return nil }
 func (emptySources) All() []*alpm.Package               { return nil }
 
-func (a *app) updateCmd(args []string) int {
-	src := repo.NewSources(a.cfg())
-	if !a.runUpdate(src) {
-		return 1
+func (a *app) prepareUpdate() {
+	if a.root != "/" {
+		return
 	}
-	return 0
+	a.needOnline()
+	if os.Geteuid() == 0 && !a.rankedRecently() {
+		a.rankMirrors()
+	}
+}
+
+func (a *app) updateCmd(args []string) int {
+	a.prepareUpdate()
+	src := repo.NewSources(a.cfg())
+	rc := 0
+	if !a.runUpdate(src) {
+		rc = 1
+	}
+	if len(a.alpineWorld()) > 0 && os.Geteuid() == 0 {
+		if exec.Command(alpineTool, "--apk", "update").Run() != nil {
+			rc = 1
+		}
+	}
+	return rc
 }
 
 func (a *app) upgradeCmd(args []string) int {
-	rc := 0
-	if !a.packages {
-		rc = a.baseUpgrade()
-		if a.base {
-			return rc
-		}
-	}
+	a.prepareUpdate()
 	c := a.cfg()
 	src := a.sources(c, true)
 	req := &solve.Request{Upgrade: true, Install: args, Holds: a.holds(c), HoldPkg: c.HoldPkg, NoDeps: a.noDeps, Force: a.force}
-	if r := a.execute(c, src, req, "upgrade"); r != 0 {
-		return r
+	rc := a.execute(c, src, req, "upgrade")
+	if rc != 0 || a.dryRun && len(args) > 0 {
+		return rc
+	}
+	if len(a.alpineWorld()) > 0 && os.Geteuid() == 0 && !a.dryRun {
+		fmt.Println(":: upgrading the Alpine Linux packages")
+		if alpineRun("upgrade", "--update-cache") != nil {
+			rc = 1
+		}
+	}
+	if old := a.outdatedTinybuilds(); len(old) > 0 {
+		fmt.Printf("These TINYBUILD packages have newer versions and are built from source: %s\n", strings.Join(old, " "))
+		if a.dryRun || !a.confirm("Build them now?") {
+			return rc
+		}
+		if r := a.buildTinybuilds(old); r != 0 {
+			rc = r
+		}
 	}
 	return rc
 }
@@ -296,21 +424,33 @@ func (a *app) printPlan(plan *solve.Plan, downloads []repo.Download) {
 }
 
 func (a *app) execute(c *repo.Config, src solve.Repos, req *solve.Request, command string) int {
+	for round := 0; ; round++ {
+		rc, again := a.executeOnce(c, src, req, command, round < 4)
+		if !again {
+			return rc
+		}
+	}
+}
+
+func (a *app) executeOnce(c *repo.Config, src solve.Repos, req *solve.Request, command string, retry bool) (int, bool) {
 	local := a.localDB()
 	if err := local.LoadFiles(); err != nil {
 		fail("%v", err)
 	}
 	plan, err := solve.Solve(local, src, req)
 	if err != nil {
+		if retry && a.resolveBlocks(err, req, src) {
+			return 0, true
+		}
 		fmt.Fprintf(os.Stderr, "tipi: the request can not be met:\n%v\n", err)
-		return 1
+		return 1, false
 	}
 	if len(plan.Install) == 0 && len(plan.Remove) == 0 {
 		for _, n := range plan.Notes {
 			fmt.Printf("note: %s\n", n)
 		}
 		fmt.Println("Nothing to do.")
-		return 0
+		return 0, false
 	}
 	var fromRepo []*alpm.Package
 	for _, it := range plan.Install {
@@ -325,18 +465,42 @@ func (a *app) execute(c *repo.Config, src solve.Repos, req *solve.Request, comma
 	}
 	a.printPlan(plan, downloads)
 	if a.dryRun {
-		return 0
+		return 0, false
 	}
 	if !a.confirm("Go ahead?") {
-		return 1
+		return 1, false
+	}
+	if err := a.spaceBefore(c, plan, downloads); err != nil {
+		fmt.Fprintf(os.Stderr, "tipi: %v\nNothing was changed.\n", err)
+		return 1, false
 	}
 	if sources != nil && len(downloads) > 0 {
 		cx, cancel := ctx()
+		var m *meter
+		if a.bars() {
+			var total int64
+			n := 0
+			for _, d := range downloads {
+				if !d.Cache {
+					total += d.Size
+					n++
+				}
+			}
+			if n > 0 {
+				fmt.Println(":: Retrieving packages...")
+				m = newMeter(n, total, a.color())
+				sources.Fetcher.Watch = m.Watch
+			}
+		}
 		err := sources.Fetch(cx, downloads)
+		if m != nil {
+			m.Close()
+			sources.Fetcher.Watch = nil
+		}
 		cancel()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "tipi: %v\nNothing was changed.\n", err)
-			return 1
+			return 1, false
 		}
 	}
 	files := make(map[string]*alpm.PkgFile)
@@ -355,9 +519,29 @@ func (a *app) execute(c *repo.Config, src solve.Repos, req *solve.Request, comma
 			files[it.Pkg.Name] = it.File
 		}
 	}
-	added, ok := a.abiCheck(local, plan, files)
+	if is32x86(c.Arch) && !a.inSource {
+		var bad []string
+		for _, d := range downloads {
+			if r := unfitFile(files[d.Pkg.Name]); r != "" {
+				bad = append(bad, d.Pkg.Name)
+			}
+		}
+		if len(bad) > 0 {
+			fmt.Printf("These packages need a newer CPU than this one (SSE2, or CX8 for Go and Rust): %s\n", strings.Join(bad, " "))
+			if len(req.Install) == 0 || req.Upgrade {
+				fmt.Println("Nothing was changed.")
+				return 1, false
+			}
+			return a.sourceBuild(req.Install, false, false), false
+		}
+	}
+	added, ok, breaks := a.abiCheck(local, plan, files)
 	if !ok {
-		return 1
+		if sources != nil && retry && a.abiFix(breaks, plan, local, sources, req) {
+			return 0, true
+		}
+		fmt.Println("Nothing was changed. Upgrade or rebuild the packages above together with this change, or use --ignore-abi.")
+		return 1, false
 	}
 	tp := &txn.Plan{Command: command, Overwrite: a.overwrite}
 	for _, r := range plan.Remove {
@@ -369,19 +553,27 @@ func (a *app) execute(c *repo.Config, src solve.Repos, req *solve.Request, comma
 	}
 	sys := a.sys()
 	start := time.Now()
+	if !a.quiet {
+		fmt.Println(":: Processing package changes...")
+	}
 	g, err := sys.Apply(tp)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "tipi: %v\n", err)
-		return 1
+		return 1, false
 	}
 	for _, p := range added {
 		depdb.Save(a.dbDir, p)
+	}
+	for _, it := range plan.Install {
+		if it.Pkg.Name == "pacman" && it.Old == nil && a.root == "/" {
+			a.initPacmanKeys()
+		}
 	}
 	for _, r := range plan.Remove {
 		depdb.Remove(a.dbDir, r.Pkg.Name)
 	}
 	fmt.Printf("Done in %.1fs. This is generation %d (tipi rollback %d goes back).\n", time.Since(start).Seconds(), g.Number, g.Number-1)
-	return 0
+	return 0, false
 }
 
 func (a *app) depsDB(local *alpm.DB) *depdb.DB {
@@ -421,7 +613,7 @@ func (a *app) depsDB(local *alpm.DB) *depdb.DB {
 	return depdb.New(a.root, keep)
 }
 
-func (a *app) abiCheck(local *alpm.DB, plan *solve.Plan, files map[string]*alpm.PkgFile) ([]*depdb.Package, bool) {
+func (a *app) abiCheck(local *alpm.DB, plan *solve.Plan, files map[string]*alpm.PkgFile) ([]*depdb.Package, bool, []depdb.Break) {
 	db := a.depsDB(local)
 	tmp := filepath.Join(a.root, "var", "cache", "tipi")
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
@@ -466,7 +658,7 @@ func (a *app) abiCheck(local *alpm.DB, plan *solve.Plan, files map[string]*alpm.
 		if !a.quiet {
 			fmt.Println("ABI check: every library and symbol the changed and remaining programs need is there.")
 		}
-		return added, true
+		return added, true, nil
 	}
 	fmt.Println("ABI check: this change would break:")
 	for _, b := range breaks {
@@ -492,10 +684,9 @@ func (a *app) abiCheck(local *alpm.DB, plan *solve.Plan, files map[string]*alpm.
 	}
 	if a.ignoreABI {
 		fmt.Println("Going ahead anyway (--ignore-abi).")
-		return added, true
+		return added, true, nil
 	}
-	fmt.Println("Nothing was changed. Upgrade or rebuild the packages above together with this change, or use --ignore-abi.")
-	return nil, false
+	return nil, false, breaks
 }
 
 func appendUnique(list []string, s string) []string {
@@ -570,7 +761,7 @@ func (a *app) holdsCmd() int {
 		fmt.Println("Held: " + strings.Join(list, " "))
 	}
 	if ignored > 0 {
-		fmt.Printf("%d more are held by IgnorePkg in pacman.conf.\n", ignored)
+		fmt.Printf("%d more are held by IgnorePkg in /etc/tipi.conf.\n", ignored)
 	}
 	return 0
 }
@@ -583,6 +774,21 @@ func (a *app) searchCmd(args []string) int {
 	src := a.sources(c, false)
 	local := a.localDB()
 	found := 0
+	for _, t := range a.allTinybuilds() {
+		if !matchesAll(t.name+" "+t.desc, args) {
+			continue
+		}
+		found++
+		if a.quiet {
+			fmt.Println(t.name)
+			continue
+		}
+		mark := ""
+		if l := local.Get(t.name); l != nil {
+			mark = " [installed: " + l.Version + "]"
+		}
+		fmt.Printf("tinybuild/%s %s%s\n    %s\n", t.name, t.version, mark, t.desc)
+	}
 	for _, db := range src.DBs {
 		for _, p := range db.Packages() {
 			text := strings.ToLower(p.Name + " " + p.Desc)
@@ -610,6 +816,13 @@ func (a *app) searchCmd(args []string) int {
 			}
 			fmt.Printf("%s/%s %s%s\n    %s\n", db.Name, p.Name, p.Version, mark, p.Desc)
 		}
+	}
+	for _, l := range a.alpineSearch(args) {
+		found++
+		if a.quiet {
+			l, _, _ = strings.Cut(l, " ")
+		}
+		fmt.Println(l)
 	}
 	if found == 0 {
 		return 1
@@ -652,9 +865,6 @@ func (a *app) generationsCmd() int {
 }
 
 func (a *app) rollbackCmd(args []string) int {
-	if a.base {
-		return a.baseRollback()
-	}
 	sys := a.sys()
 	to := -1
 	if len(args) == 1 {
@@ -694,4 +904,80 @@ func (a *app) recoverCmd() int {
 	}
 	fmt.Println("No interrupted transaction is left.")
 	return 0
+}
+
+func (a *app) bars() bool {
+	return !a.quiet && isTerminal(os.Stdout)
+}
+
+func (a *app) color() bool {
+	if os.Getenv("NO_COLOR") != "" || !isTerminal(os.Stdout) {
+		return false
+	}
+	c, err := repo.LoadConfig(a.root, a.config)
+	return err == nil && c.Color
+}
+
+func (a *app) initPacmanKeys() {
+	if conf, err := os.ReadFile("/etc/tipi.conf"); err == nil {
+		if old, err := os.ReadFile("/etc/pacman.conf"); err == nil && string(old) != string(conf) {
+			os.WriteFile("/etc/pacman.conf.pacnew", old, 0o644)
+		}
+		if os.WriteFile("/etc/pacman.conf", conf, 0o644) == nil {
+			fmt.Println(":: pacman uses the repositories in /etc/tipi.conf (its own file is /etc/pacman.conf.pacnew)")
+		}
+	}
+	if _, err := exec.LookPath("pacman-key"); err != nil {
+		return
+	}
+	local := a.localDB()
+	var keyrings []string
+	for _, k := range []string{"archlinux32", "archlinux", "archlinuxarm", "tinyhat"} {
+		if local.Get(k+"-keyring") != nil {
+			keyrings = append(keyrings, k)
+		}
+	}
+	if len(keyrings) == 0 {
+		return
+	}
+	run := func(args ...string) bool {
+		cmd := exec.Command("pacman-key", args...)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		return cmd.Run() == nil
+	}
+	fmt.Println(":: setting up pacman's keyring")
+	if !exists("/etc/pacman.d/gnupg/trustdb.gpg") && !run("--init") {
+		return
+	}
+	if run(append([]string{"--populate"}, keyrings...)...) && slices.Contains(keyrings, "archlinux32") {
+		run("--lsign-key", "80EC18799E8BCD375C6E64ABE4D41569196B1160")
+	}
+}
+
+func (a *app) spaceBefore(c *repo.Config, plan *solve.Plan, downloads []repo.Download) error {
+	var dl, inst int64
+	for _, d := range downloads {
+		if !d.Cache {
+			dl += d.Size
+		}
+	}
+	for _, it := range plan.Install {
+		inst += it.Pkg.Size
+	}
+	var st syscall.Statfs_t
+	cache := c.CacheDir()
+	os.MkdirAll(cache, 0o755)
+	if syscall.Statfs(cache, &st) != nil {
+		return nil
+	}
+	free := int64(st.Bavail) * int64(st.Bsize)
+	need := dl + 16<<20
+	var rst syscall.Statfs_t
+	if syscall.Statfs(a.root, &rst) == nil && rst.Fsid == st.Fsid {
+		need += inst
+	}
+	if need > free {
+		return fmt.Errorf("not enough free space: about %d MiB are needed (%d MiB to download), and %d MiB are free", need>>20, dl>>20, free>>20)
+	}
+	return nil
 }

@@ -184,9 +184,9 @@ func (a *app) reconcileCmd(args []string) int {
 			return 0
 		}
 		roots := persistRoots(persist)
-		for i := len(roots) - 1; i >= 0; i-- {
-			if roots[i] != current {
-				source = roots[i]
+		for _, root := range slices.Backward(roots) {
+			if root != current {
+				source = root
 				break
 			}
 		}

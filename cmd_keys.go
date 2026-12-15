@@ -104,7 +104,7 @@ func (a *app) keyAdd(repoName, src string) int {
 		known = known || r.Name == repoName
 	}
 	if !known {
-		fmt.Fprintf(os.Stderr, "tipi: warning: there is no repository named %s in pacman.conf (yet)\n", repoName)
+		fmt.Fprintf(os.Stderr, "tipi: warning: there is no repository named %s in /etc/tipi.conf (yet)\n", repoName)
 	}
 	want := strings.ToUpper(strings.ReplaceAll(src, " ", ""))
 	var data []byte

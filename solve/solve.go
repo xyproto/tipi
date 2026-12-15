@@ -28,6 +28,15 @@ type Request struct {
 	HoldPkg   []string
 	NoDeps    bool
 	Force     bool
+	DepFiles  []*alpm.PkgFile
+	Refresh   []string
+}
+
+type Block struct {
+	By   string
+	Need string
+	Held *alpm.Package
+	Cand *alpm.Package
 }
 
 type Item struct {
@@ -51,6 +60,7 @@ type Plan struct {
 
 type Error struct {
 	Problems []string
+	Blocks   []Block
 }
 
 func (e *Error) Error() string {
@@ -65,6 +75,7 @@ type solver struct {
 	planned  map[string]*Item
 	removed  map[string]*Removal
 	problems []string
+	blocks   []Block
 }
 
 func Solve(local *alpm.DB, repos Repos, req *Request) (*Plan, error) {
@@ -89,6 +100,17 @@ func Solve(local *alpm.DB, repos Repos, req *Request) (*Plan, error) {
 			continue
 		}
 		s.add(&Item{Pkg: f.Info, File: f, Why: "requested"}, true)
+	}
+	for _, f := range req.DepFiles {
+		if upToDate(f.Info) {
+			continue
+		}
+		s.add(&Item{Pkg: f.Info, File: f, Why: "compat libraries"}, false)
+	}
+	for _, t := range req.Refresh {
+		if p := s.repos.Get(t); p != nil {
+			s.add(&Item{Pkg: p, Why: "replaces Tiny Hat's build"}, false)
+		}
 	}
 	for _, t := range req.Install {
 		p := s.find(t)
@@ -117,7 +139,7 @@ func Solve(local *alpm.DB, repos Repos, req *Request) (*Plan, error) {
 	}
 	s.checkRemovals()
 	if len(s.problems) > 0 {
-		return nil, &Error{s.problems}
+		return nil, &Error{s.problems, s.blocks}
 	}
 	s.order()
 	for _, r := range s.removed {
@@ -261,7 +283,7 @@ func (s *solver) resolveDeps() {
 		it := s.plan.Install[i]
 		for _, ds := range it.Pkg.Depends {
 			d := alpm.ParseDep(ds)
-			if satisfied(d, s.world()) {
+			if satisfied(d, s.world()) || keyringNeedsPacman(it.Pkg.Name, d) {
 				continue
 			}
 			p := s.repos.Get(d.Name)
@@ -278,6 +300,7 @@ func (s *solver) resolveDeps() {
 			}
 			if s.req.Holds[p.Name] && s.local.Get(p.Name) != nil {
 				s.problems = append(s.problems, fmt.Sprintf("%s needs %s, but %s is held at %s", it.Pkg.Name, ds, p.Name, s.local.Get(p.Name).Version))
+				s.blocks = append(s.blocks, Block{By: it.Pkg.Name, Need: ds, Held: s.local.Get(p.Name), Cand: p})
 				continue
 			}
 			s.add(&Item{Pkg: p, Why: "needed by " + it.Pkg.Name}, false)
@@ -322,6 +345,9 @@ func (s *solver) requiredBy(name string, world []*alpm.Package) []string {
 	for _, q := range world {
 		for _, ds := range q.Depends {
 			d := alpm.ParseDep(ds)
+			if keyringNeedsPacman(q.Name, d) {
+				continue
+			}
 			if d.SatisfiedBy(p) && !satisfiedWithout(d, world, p) {
 				out = append(out, q.Name)
 			}
@@ -422,4 +448,8 @@ func (s *solver) order() {
 		visit(it)
 	}
 	s.plan.Install = out
+}
+
+func keyringNeedsPacman(name string, d alpm.Dep) bool {
+	return d.Name == "pacman" && strings.HasSuffix(name, "-keyring")
 }

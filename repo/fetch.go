@@ -22,6 +22,7 @@ var ErrNotModified = errors.New("not modified")
 type Fetcher struct {
 	Client   *http.Client
 	Progress io.Writer
+	Watch    func(label string, got, size int64, done bool)
 	mu       sync.Mutex
 	Bytes    int64
 }
@@ -140,7 +141,16 @@ func (f *Fetcher) getOne(ctx context.Context, rawURL string, req Request) error 
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(out, resp.Body)
+	var body io.Reader = resp.Body
+	size := req.Size
+	if size == 0 && resp.ContentLength > 0 {
+		size = offset + resp.ContentLength
+	}
+	if f.Watch != nil {
+		body = &watched{r: resp.Body, got: offset, size: size, label: req.Label, watch: f.Watch}
+		f.Watch(req.Label, offset, size, false)
+	}
+	n, err := io.Copy(out, body)
 	f.mu.Lock()
 	f.Bytes += n
 	f.mu.Unlock()
@@ -187,6 +197,9 @@ func (f *Fetcher) GetAll(ctx context.Context, reqs []Request, parallel int) []er
 			defer wg.Done()
 			defer func() { <-sem }()
 			errs[i] = f.Get(ctx, reqs[i])
+			if f.Watch != nil {
+				f.Watch(reqs[i].Label, -1, -1, true)
+			}
 			if f.Progress != nil && errs[i] == nil {
 				fmt.Fprintf(f.Progress, "  got %s\n", reqs[i].Label)
 			}
@@ -194,4 +207,19 @@ func (f *Fetcher) GetAll(ctx context.Context, reqs []Request, parallel int) []er
 	}
 	wg.Wait()
 	return errs
+}
+
+type watched struct {
+	r     io.Reader
+	got   int64
+	size  int64
+	label string
+	watch func(string, int64, int64, bool)
+}
+
+func (w *watched) Read(p []byte) (int, error) {
+	n, err := w.r.Read(p)
+	w.got += int64(n)
+	w.watch(w.label, w.got, w.size, false)
+	return n, err
 }

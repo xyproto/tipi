@@ -387,6 +387,9 @@ func (s *System) scriptletData(script []byte, fn string, args ...string) {
 	if s.NoScripts || script == nil || !hasFunction(script, fn) {
 		return
 	}
+	if bytes.Contains(script, []byte("pacman-key")) && !fileExists(s.host("/usr/bin/pacman-key")) {
+		return
+	}
 	tmpDir := s.host("/tmp")
 	if err := os.MkdirAll(tmpDir, 0o1777); err != nil {
 		s.logf("warning: %s: %v", fn, err)
@@ -409,4 +412,9 @@ func (s *System) scriptletData(script []byte, fn string, args ...string) {
 	if err := s.runIn(argv, nil); err != nil {
 		s.logf("warning: %s failed: %v", fn, err)
 	}
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
 }

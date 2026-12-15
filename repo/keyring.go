@@ -362,8 +362,7 @@ func (k *Keyring) VerifyFile(path string, sig []byte, repo string) (string, erro
 	defer f.Close()
 	who, err := k.Verify(bufio.NewReaderSize(f, 1<<16), sig, repo)
 	if err != nil {
-		var ue *UnknownKeyError
-		if errors.As(err, &ue) {
+		if ue, ok := errors.AsType[*UnknownKeyError](err); ok {
 			ue.File = filepath.Base(path)
 			return "", ue
 		}

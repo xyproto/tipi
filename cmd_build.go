@@ -163,6 +163,21 @@ func (a *app) buildCmd(args []string) int {
 	if len(args) == 0 {
 		args = []string{"."}
 	}
+	var names []string
+	for _, arg := range args {
+		if fi, err := os.Stat(arg); err != nil || !fi.IsDir() {
+			names = append(names, arg)
+		}
+	}
+	if len(names) > 0 {
+		if len(names) != len(args) {
+			fail("give either directories or package names to tipi build, not both")
+		}
+		if a.on != "" {
+			fail("--on HOST builds a TINYBUILD or PKGBUILD directory")
+		}
+		return a.sourceBuild(names, true, false)
+	}
 	var built []string
 	for _, dir := range args {
 		abs, err := filepath.Abs(dir)

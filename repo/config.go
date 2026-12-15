@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -28,6 +29,7 @@ type Config struct {
 	LocalSig    []string
 	Repos       []*Repo
 	Parallel    int
+	Color       bool
 }
 
 func hostArch() string {
@@ -61,7 +63,10 @@ func exists(p string) bool {
 func LoadConfig(root, path string) (*Config, error) {
 	c := &Config{Root: root, Parallel: 4, SigLevel: []string{"Required", "DatabaseOptional"}}
 	if path == "" {
-		path = c.hostOrOuter("/etc/pacman.conf")
+		path = c.hostOrOuter("/etc/tipi.conf")
+		if !exists(path) {
+			path = c.hostOrOuter("/etc/pacman.conf")
+		}
 	}
 	if err := c.parse(path, ""); err != nil {
 		return nil, err
@@ -179,6 +184,12 @@ func (c *Config) parse(path, section string) error {
 			c.SigLevel = strings.Fields(value)
 		case "LocalFileSigLevel":
 			c.LocalSig = strings.Fields(value)
+		case "Color":
+			c.Color = true
+		case "ParallelDownloads":
+			if n, err := strconv.Atoi(value); err == nil && n > 0 {
+				c.Parallel = n
+			}
 		}
 	}
 	return sc.Err()

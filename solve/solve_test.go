@@ -194,3 +194,42 @@ func TestNeededSkipsUpToDate(t *testing.T) {
 		t.Fatalf("plan %+v", plan.Install)
 	}
 }
+
+func TestHeldBlockIsReported(t *testing.T) {
+	local := localDB(pkg("python=3.15.0-1"))
+	repos := fakeRepos{pkg("python=3.14.2-1"), pkg("python-foo=1-1", "python<3.15")}
+	_, err := Solve(local, repos, &Request{Install: []string{"python-foo"}, Holds: map[string]bool{"python": true}})
+	se, ok := err.(*Error)
+	if !ok || len(se.Blocks) != 1 || se.Blocks[0].Held.Name != "python" || se.Blocks[0].Cand.Version != "3.14.2-1" || se.Blocks[0].By != "python-foo" {
+		t.Fatalf("want one block by python-foo on held python, got %v", err)
+	}
+	plan, err := Solve(local, repos, &Request{Install: []string{"python-foo"}, Refresh: []string{"python"}, Holds: map[string]bool{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := ""
+	for _, it := range plan.Install {
+		got += it.Pkg.Name + "=" + it.Pkg.Version + " "
+	}
+	if got != "python=3.14.2-1 python-foo=1-1 " && got != "python-foo=1-1 python=3.14.2-1 " {
+		t.Fatalf("plan: %s", got)
+	}
+}
+
+func TestKeyringNeedsNoPacman(t *testing.T) {
+	repos := fakeRepos{pkg("archlinux-keyring=20261201-1", "pacman"), pkg("pacman=7.1.0-1")}
+	plan, err := Solve(localDB(), repos, &Request{Install: []string{"archlinux-keyring"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in, _ := names(plan); in != "archlinux-keyring" {
+		t.Fatalf("pacman should not be pulled in by a keyring: %s", in)
+	}
+	plan, err = Solve(localDB(), fakeRepos{pkg("pacman-contrib=1-1", "pacman"), pkg("pacman=7.1.0-1")}, &Request{Install: []string{"pacman-contrib"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in, _ := names(plan); !strings.Contains(" "+in+" ", " pacman ") {
+		t.Fatalf("pacman-contrib needs pacman: %s", in)
+	}
+}

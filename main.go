@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"sort"
@@ -13,6 +14,7 @@ import (
 	"github.com/xyproto/tipi/abi"
 	"github.com/xyproto/tipi/alpm"
 	"github.com/xyproto/tipi/depdb"
+	"github.com/xyproto/tipi/repo"
 )
 
 const version = "0.3.0"
@@ -22,20 +24,34 @@ const usage = `tipi ` + version + ` - the Tiny Hat package manager
 usage: tipi [OPTION]... COMMAND [ARG]...
 
 Packages:
-  install NAME|FILE...  install packages (and what they need) from the repositories, or package files
+  install NAME|FILE...  install packages (and what they need) from the repositories, or package files;
+                        a name with a TINYBUILD in /usr/share/tinyhat/tinybuilds is built from source,
+                        alpine/NAME comes from Alpine Linux (also when no repository has NAME),
+                        arch/NAME only from the Arch Linux repositories
   remove NAME...        remove packages (-s: also dependencies nothing else needs, --cascade: also what needs them)
-  update                download the repository databases (only those that changed)
-  upgrade               upgrade the base system (on a Tiny Hat stick) and all packages; --base or --packages
+  autoremove            remove the dependencies that no installed package needs anymore
+  update                download the repository databases (only those that changed); ranks the mirrors once a week
+  upgrade               upgrade the installed packages (also downloads the databases first), Alpine Linux
+                        packages, and TINYBUILD packages with newer TINYBUILDs
+  distupgrade           upgrade Tiny Hat itself to the latest release (on a Tiny Hat stick), downloading only
+                        what changed; the current version stays for going back (also: dist-upgrade, full-upgrade)
+  distrollback          go back to the Tiny Hat version before the last distupgrade, at the next restart
+  clean                 remove the cached package files of versions that are not installed
   downgrade NAME=VER... install an older version from the cache or the Arch archive, and hold it
   hold NAME... | unhold NAME... | holds
   build [DIR]...        build a TINYBUILD (makep) or PKGBUILD (makepkg), --on HOST over ssh; --install
-  search WORD...        search the repositories
+  build NAME...         build packages from their Arch Linux PKGBUILD (or the AUR) and install them, with
+                        an estimate of the time and disk space first (-n: only the estimate); on 32-bit x86,
+                        install offers this by itself when a package is missing or needs SSE2
+  search WORD...        search TINYBUILDs, the repositories and Alpine Linux
+  mirrors               choose the fastest package mirrors (update does this once a week)
+  online                tell if the package servers can be reached
   generations           list the transactions that can be rolled back
   rollback [N]          go back to generation N (default: the one before the last)
   recover               undo a transaction that was interrupted
 
 Queries:
-  list [-q] | info NAME... | files NAME... | owner PATH...
+  list [-q] | info NAME... (also: show) | files NAME... | owner PATH...
   scan [NAME...]        record the libraries, symbols and interpreters of installed packages
   needs PATH...         what a program or library needs, and where each need resolves
   why NAME|SONAME|PATH  which files use it, and how many symbols
@@ -53,12 +69,16 @@ Base system:
   zsyncmake FILE [URL]  write FILE.zsync for diff downloads
   zsync URL.zsync [-i SEED]... -o OUT   download a file, reusing what SEED files already have
 
+pacman style:
+  -S NAME... | -Sy | -Syu | -Ss WORD | -Si NAME | -Sc | -U FILE...
+  -R NAME... | -Rs | -Rns | -Rc | -Q | -Qq | -Qi NAME | -Ql NAME | -Qo PATH | -Qdt | -Qdtt
+
 Options:
   -r ROOT        work on the system in ROOT instead of /
-  --config FILE  pacman.conf to read (default ROOT/etc/pacman.conf, or /etc/pacman.conf)
+  --config FILE  configuration to read, in pacman.conf format (default ROOT/etc/tipi.conf, else ROOT/etc/pacman.conf)
   --db DIR       the dependency database (default ROOT/var/lib/tipi/deps)
-  -y, --yes      do not ask before changing anything
-  -n, --dry-run  show the plan and stop
+  -y, --yes      do not ask before changing anything (also: --assume-yes, --noconfirm)
+  -n, --dry-run  show the plan and stop (also: --simulate)
   --asdeps       mark installed packages as dependencies
   --needed       skip named packages that are installed and up to date
   --nodeps       skip dependency resolution (the ABI check still runs)
@@ -85,14 +105,13 @@ type app struct {
 	force     bool
 	install   bool
 	quiet     bool
-	base      bool
-	packages  bool
 	headers   bool
 	on        string
 	keep      int
 	overwrite []string
 	seeds     []string
 	out       string
+	inSource  bool
 }
 
 func main() {
@@ -105,6 +124,14 @@ func main() {
 			fail("%s needs a value", raw[i])
 		}
 		return raw[i+1]
+	}
+	if filepath.Base(os.Args[0]) == "apk" {
+		raw = a.apkArgs(raw)
+	}
+	if len(raw) > 0 {
+		if cmd, ok := a.pacmanOp(raw[0], raw[1:]); ok {
+			raw = append([]string{cmd}, raw[1:]...)
+		}
 	}
 	for i := 0; i < len(raw); i++ {
 		switch arg := raw[i]; arg {
@@ -136,9 +163,9 @@ func main() {
 		case "-o":
 			a.out = need(i)
 			i++
-		case "-y", "--yes", "--noconfirm":
+		case "-y", "--yes", "--assume-yes", "--noconfirm":
 			a.yes = true
-		case "-n", "--dry-run":
+		case "-n", "--dry-run", "--simulate":
 			a.dryRun = true
 		case "--asdeps":
 			a.asDeps = true
@@ -162,10 +189,6 @@ func main() {
 			a.install = true
 		case "-q", "--quiet":
 			a.quiet = true
-		case "--base":
-			a.base = true
-		case "--packages":
-			a.packages = true
 		case "--headers":
 			a.headers = true
 		case "-h", "--help":
@@ -194,11 +217,18 @@ func main() {
 		os.Exit(2)
 	}
 	cmd, rest := args[0], args[1:]
+	switch cmd {
+	case "install", "add", "remove", "rm", "update", "upgrade", "distupgrade", "dist-upgrade", "full-upgrade",
+		"distrollback", "autoremove", "clean", "downgrade", "hold", "unhold", "rollback", "recover", "mirrors", "key":
+		if os.Geteuid() != 0 && a.root == "/" && !a.dryRun {
+			fail("%s changes the system, so it needs root: doas %s %s", cmd, filepath.Base(os.Args[0]), strings.Join(os.Args[1:], " "))
+		}
+	}
 	var rc int
 	switch cmd {
 	case "list":
 		rc = a.list(rest)
-	case "info":
+	case "info", "show":
 		rc = a.info(rest)
 	case "files":
 		rc = a.files(rest)
@@ -214,6 +244,10 @@ func main() {
 		rc = a.breaks(rest)
 	case "check":
 		rc = a.check(rest)
+	case "online":
+		rc = a.onlineCmd()
+	case "mirrors":
+		rc = a.mirrorsCmd()
 	case "install", "add":
 		rc = a.installCmd(rest)
 	case "remove", "rm":
@@ -222,6 +256,18 @@ func main() {
 		rc = a.updateCmd(rest)
 	case "upgrade":
 		rc = a.upgradeCmd(rest)
+	case "distupgrade", "dist-upgrade", "full-upgrade":
+		rc = a.baseUpgrade()
+	case "distrollback":
+		rc = a.baseRollback()
+	case "autoremove":
+		rc = a.autoremoveCmd()
+	case "orphans":
+		rc = a.orphansCmd(true)
+	case "orphans-all":
+		rc = a.orphansCmd(false)
+	case "clean":
+		rc = a.cleanCmd()
 	case "downgrade":
 		rc = a.downgradeCmd(rest)
 	case "hold":
@@ -287,6 +333,24 @@ func (a *app) deps() *depdb.DB {
 
 func (a *app) list(args []string) int {
 	quiet := a.quiet
+	if len(args) > 0 {
+		db := a.alpm()
+		rc := 0
+		for _, name := range args {
+			p := db.Get(name)
+			if p == nil {
+				fmt.Fprintf(os.Stderr, "error: package '%s' was not found\n", name)
+				rc = 1
+				continue
+			}
+			if quiet {
+				fmt.Println(p.Name)
+			} else {
+				fmt.Println(p.Name, p.Version)
+			}
+		}
+		return rc
+	}
 	for _, p := range a.alpm().Packages() {
 		if quiet {
 			fmt.Println(p.Name)
@@ -294,7 +358,51 @@ func (a *app) list(args []string) int {
 			fmt.Println(p.Name, p.Version)
 		}
 	}
+	for _, n := range a.alpineWorld() {
+		if quiet {
+			fmt.Println("alpine/" + n)
+		} else if out, err := alpineOut("info", "-e", "-v", n); err == nil {
+			fmt.Println("alpine/" + strings.TrimSpace(string(out)))
+		}
+	}
 	return 0
+}
+
+func (a *app) alpineInfo(name string) bool {
+	if !a.alpineReady() {
+		return false
+	}
+	cmd := exec.Command(alpineTool, "apk", "info", "-a", name)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run() == nil
+}
+
+func (a *app) otherInfo(name string) bool {
+	c := a.cfg()
+	src := repo.NewSources(c)
+	if src.Load() == nil {
+		if p := src.Get(name); p != nil {
+			fields := [][2]string{
+				{"Repository", p.Repo}, {"Name", p.Name}, {"Version", p.Version}, {"Description", p.Desc}, {"URL", p.URL},
+				{"Architecture", p.Arch}, {"Licenses", joined(p.Licenses)}, {"Provides", joined(p.Provides)},
+				{"Depends On", joined(p.Depends)}, {"Optional Deps", joined(p.OptDepends)},
+				{"Conflicts With", joined(p.Conflicts)}, {"Replaces", joined(p.Replaces)},
+				{"Download Size", mib(p.CSize)}, {"Installed Size", mib(p.Size)}, {"Packager", p.Packager},
+				{"Build Date", dateOf(p.BuildDate)},
+			}
+			for _, f := range fields {
+				fmt.Printf("%-15s: %s\n", f[0], f[1])
+			}
+			fmt.Println()
+			return true
+		}
+	}
+	if t := a.readTinybuild(name); t != nil {
+		fmt.Printf("%-15s: %s\n%-15s: %s\n%-15s: %s\n%-15s: %s\n%-15s: %s\n\n", "Repository", "TINYBUILD (built from source when installed)",
+			"Name", t.name, "Version", t.version, "Description", t.desc, "Depends On", joined(t.deps))
+		return true
+	}
+	return a.alpineHas(name) && a.alpineInfo(name)
 }
 
 func joined(list []string) string {
@@ -315,9 +423,20 @@ func (a *app) info(args []string) int {
 	db := a.alpm()
 	rc := 0
 	for _, name := range args {
+		name = strings.TrimPrefix(name, "arch/")
+		if n, ok := strings.CutPrefix(name, "alpine/"); ok {
+			if a.alpineInfo(n) {
+				continue
+			}
+			rc = 1
+			continue
+		}
 		p := db.Get(name)
 		if p == nil {
-			fmt.Fprintf(os.Stderr, "tipi: %s is not installed\n", name)
+			if a.otherInfo(name) {
+				continue
+			}
+			fmt.Fprintf(os.Stderr, "tipi: package '%s' was not found\n", name)
 			rc = 1
 			continue
 		}
@@ -355,7 +474,11 @@ func (a *app) files(args []string) int {
 			fail("%v", err)
 		}
 		for _, f := range p.Files {
-			fmt.Printf("%s /%s\n", p.Name, f)
+			if a.quiet {
+				fmt.Printf("/%s\n", f)
+			} else {
+				fmt.Printf("%s /%s\n", p.Name, f)
+			}
 		}
 	}
 	return rc
@@ -386,7 +509,11 @@ func (a *app) owner(args []string) int {
 			rc = 1
 			continue
 		}
-		fmt.Printf("%s is owned by %s %s\n", path, p.Name, p.Version)
+		if a.quiet {
+			fmt.Println(p.Name)
+		} else {
+			fmt.Printf("%s is owned by %s %s\n", path, p.Name, p.Version)
+		}
 	}
 	return rc
 }
