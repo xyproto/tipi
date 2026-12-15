@@ -65,4 +65,4 @@ The checks resolve libraries the way `ld.so` does (`RPATH`, `$ORIGIN`, `RUNPATH`
 ### General info
 
 * License: BSD-3-Clause
-* Version: 0.3.0
+* Version: 0.4.0
