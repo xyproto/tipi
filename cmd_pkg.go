@@ -177,6 +177,10 @@ func (a *app) installCmd(args []string) int {
 	}
 	c := a.cfg()
 	req := &solve.Request{AsDeps: a.asDeps, NoDeps: a.noDeps, HoldPkg: c.HoldPkg, Force: a.force}
+	if a.refresh {
+		a.prepareUpdate()
+		a.sources(c, true)
+	}
 	var names, apks, tbs []string
 	for _, arg := range args {
 		switch {
@@ -191,10 +195,19 @@ func (a *app) installCmd(args []string) int {
 			apks = append(apks, strings.TrimPrefix(arg, "alpine/"))
 		case strings.HasPrefix(arg, "arch/"):
 			names = append(names, strings.TrimPrefix(arg, "arch/"))
-		case !a.inSource && a.tinybuildDir(arg) != "":
+		case strings.HasPrefix(arg, "tinybuild/"):
+			tbs = append(tbs, strings.TrimPrefix(arg, "tinybuild/"))
+		case !a.inSource && a.tinybuildDir(arg) != "" && !a.repoHas(c, arg):
 			tbs = append(tbs, arg)
 		default:
 			names = append(names, arg)
+		}
+	}
+	for _, n := range names {
+		if n == "pacman" {
+			if fi, err := os.Lstat(a.host("/usr/bin/pacman")); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				a.overwrite = append(a.overwrite, "/usr/bin/pacman")
+			}
 		}
 	}
 	rc := 0
@@ -775,7 +788,7 @@ func (a *app) searchCmd(args []string) int {
 	local := a.localDB()
 	found := 0
 	for _, t := range a.allTinybuilds() {
-		if !matchesAll(t.name+" "+t.desc, args) {
+		if !matchesAll(t.name+" "+t.desc, args) || src.Get(t.name) != nil {
 			continue
 		}
 		found++
@@ -817,7 +830,8 @@ func (a *app) searchCmd(args []string) int {
 			fmt.Printf("%s/%s %s%s\n    %s\n", db.Name, p.Name, p.Version, mark, p.Desc)
 		}
 	}
-	for _, l := range a.alpineSearch(args) {
+	lines, noIndex := a.alpineSearch(args)
+	for _, l := range lines {
 		found++
 		if a.quiet {
 			l, _, _ = strings.Cut(l, " ")
@@ -825,6 +839,9 @@ func (a *app) searchCmd(args []string) int {
 		fmt.Println(l)
 	}
 	if found == 0 {
+		if noIndex {
+			fmt.Fprintln(os.Stderr, "tipi: nothing found; the Alpine Linux package list is missing, so doas tipi update may find more")
+		}
 		return 1
 	}
 	return 0
@@ -980,4 +997,15 @@ func (a *app) spaceBefore(c *repo.Config, plan *solve.Plan, downloads []repo.Dow
 		return fmt.Errorf("not enough free space: about %d MiB are needed (%d MiB to download), and %d MiB are free", need>>20, dl>>20, free>>20)
 	}
 	return nil
+}
+
+func (a *app) repoHas(c *repo.Config, name string) bool {
+	if a.repoSrc == nil {
+		s := repo.NewSources(c)
+		if s.Load() != nil {
+			return false
+		}
+		a.repoSrc = s
+	}
+	return a.repoSrc.Get(name) != nil
 }

@@ -34,6 +34,7 @@ func (a *app) pacmanOp(op string, rest []string) (string, bool) {
 		case has('y') && len(rest) == 0:
 			return "update", true
 		}
+		a.refresh = a.refresh || has('y')
 		return "install", true
 	case 'R':
 		a.recursive = a.recursive || has('s')

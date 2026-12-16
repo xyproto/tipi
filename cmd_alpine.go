@@ -148,13 +148,12 @@ var apkNameVer = regexp.MustCompile(`^(.+)-([0-9][^-]*-r[0-9]+)$`)
 
 var apkExtra = regexp.MustCompile(`-(doc|dbg|lang|openrc|bash-completion|zsh-completion|fish-completion)$`)
 
-func (a *app) alpineSearch(words []string) []string {
+func (a *app) alpineSearch(words []string) ([]string, bool) {
 	if !a.alpineReady() || len(words) == 0 {
-		return nil
+		return nil, false
 	}
 	if m, _ := filepath.Glob("/usr/lib/alpine/var/cache/apk/APKINDEX.*"); len(m) == 0 {
-		fmt.Fprintln(os.Stderr, "tipi: the Alpine Linux package list is missing, run doas tipi update")
-		return nil
+		return nil, true
 	}
 	inst := make(map[string]bool)
 	if out, err := alpineOut("info", "-v"); err == nil {
@@ -164,7 +163,7 @@ func (a *app) alpineSearch(words []string) []string {
 	}
 	out, err := alpineOut("search", "-v", "--description", words[0])
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var lines []string
 	for l := range strings.SplitSeq(string(out), "\n") {
@@ -179,7 +178,7 @@ func (a *app) alpineSearch(words []string) []string {
 		}
 		lines = append(lines, fmt.Sprintf("alpine/%s %s%s\n    %s", m[1], m[2], mark, desc))
 	}
-	return lines
+	return lines, false
 }
 
 func matchesAll(text string, words []string) bool {

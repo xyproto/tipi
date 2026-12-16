@@ -96,6 +96,8 @@ type app struct {
 	dryRun    bool
 	asDeps    bool
 	needed    bool
+	refresh   bool
+	repoSrc   *repo.Sources
 	noDeps    bool
 	ignoreABI bool
 	noScripts bool
