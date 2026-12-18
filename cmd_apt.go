@@ -17,7 +17,7 @@ func (a *app) pacmanOp(op string, rest []string) (string, bool) {
 	has := func(c byte) bool { return strings.IndexByte(op[2:], c) >= 0 }
 	for i := 2; i < len(op); i++ {
 		if !strings.ContainsRune("yuscilonqdte", rune(op[i])) {
-			fail("unknown option: %s (tipi understands -S, -Sy, -Syu, -Ss, -Si, -Sc, -R, -Rs, -Rns, -Rc, -Q, -Qi, -Ql, -Qo, -Qdt, -Qdtt and -U)", op)
+			fail("unknown option: %s (tipi understands -S, -Sy, -Syu, -Ss, -Si, -Sc, -R, -Rs, -Rns, -Rc, -Q, -Qi, -Ql, -Qo, -Qu, -Qdt, -Qdtt and -U)", op)
 		}
 	}
 	switch op[1] {
@@ -53,6 +53,8 @@ func (a *app) pacmanOp(op string, rest []string) (string, bool) {
 			return "files", true
 		case has('o'):
 			return "owner", true
+		case has('u'):
+			return "outdated", true
 		}
 		return "list", true
 	}

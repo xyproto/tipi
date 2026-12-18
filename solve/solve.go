@@ -30,6 +30,20 @@ type Request struct {
 	Force     bool
 	DepFiles  []*alpm.PkgFile
 	Refresh   []string
+	Prefer    []string
+	Only      bool
+}
+
+func Candidate(repos Repos, name string, prefer []string, only bool) *alpm.Package {
+	for _, r := range prefer {
+		if p := repos.Get(r + "/" + name); p != nil {
+			return p
+		}
+	}
+	if only {
+		return nil
+	}
+	return repos.Get(name)
 }
 
 type Block struct {
@@ -229,7 +243,7 @@ func (s *solver) sysupgrade() {
 		if s.planned[p.Name] != nil || s.removed[p.Name] != nil {
 			continue
 		}
-		cand := s.repos.Get(p.Name)
+		cand := Candidate(s.repos, p.Name, s.req.Prefer, s.req.Only)
 		if cand == nil {
 			continue
 		}
@@ -245,6 +259,9 @@ func (s *solver) sysupgrade() {
 		s.add(&Item{Pkg: cand, Why: "upgrade from " + p.Version}, false)
 	}
 	for _, cand := range s.repos.All() {
+		if s.req.Only && !slices.Contains(s.req.Prefer, cand.Repo) {
+			continue
+		}
 		for _, r := range cand.Replaces {
 			d := alpm.ParseDep(r)
 			old := s.local.Get(d.Name)

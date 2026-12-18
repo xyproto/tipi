@@ -2,6 +2,7 @@ package repo
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +14,10 @@ type Repo struct {
 	Name     string
 	Servers  []string
 	SigLevel []string
+	Source   string
+	Branch   string
+	Path     string
+	Disabled bool
 }
 
 type Config struct {
@@ -28,6 +33,8 @@ type Config struct {
 	SigLevel    []string
 	LocalSig    []string
 	Repos       []*Repo
+	AllRepos    []*Repo
+	WorkDir     string
 	Parallel    int
 	Color       bool
 }
@@ -80,7 +87,10 @@ func LoadConfig(root, path string) (*Config, error) {
 	if c.DBPath == "" {
 		c.DBPath = "/var/lib/pacman/"
 	}
-	for _, r := range c.Repos {
+	c.WorkDir = c.host("/var/cache/tipi")
+	c.AllRepos = c.Repos
+	c.Repos = nil
+	for _, r := range c.AllRepos {
 		for i, s := range r.Servers {
 			s = strings.ReplaceAll(s, "$repo", r.Name)
 			r.Servers[i] = strings.ReplaceAll(s, "$arch", c.Arch)
@@ -88,8 +98,58 @@ func LoadConfig(root, path string) (*Config, error) {
 		if len(r.SigLevel) == 0 {
 			r.SigLevel = c.SigLevel
 		}
+		if r.IsSource() && r.Branch == "" {
+			r.Branch = "main"
+		}
+		if !r.Disabled {
+			c.Repos = append(c.Repos, r)
+		}
 	}
 	return c, nil
+}
+
+func (c *Config) Use(names []string) error {
+	want := make(map[string]bool)
+	for _, n := range names {
+		found := false
+		for _, r := range c.AllRepos {
+			found = found || r.Name == n
+		}
+		if !found {
+			return fmt.Errorf("there is no repository named %s in the configuration", n)
+		}
+		want[n] = true
+	}
+	c.Repos = nil
+	for _, r := range c.AllRepos {
+		if !r.Disabled || want[r.Name] {
+			c.Repos = append(c.Repos, r)
+		}
+	}
+	return nil
+}
+
+func (c *Config) Repo(name string) *Repo {
+	for _, r := range c.Repos {
+		if r.Name == name {
+			return r
+		}
+	}
+	return nil
+}
+
+func (r *Repo) IsSource() bool {
+	return r.Source != ""
+}
+
+func (r *Repo) Location() string {
+	if r.IsSource() {
+		return "git+" + r.Source + " (" + r.Branch + ")"
+	}
+	if len(r.Servers) > 0 {
+		return r.Servers[0]
+	}
+	return ""
 }
 
 func machineArch(root string) string {
@@ -157,7 +217,17 @@ func (c *Config) parse(path, section string) error {
 		if cur != nil {
 			switch key {
 			case "Server":
+				if u, ok := strings.CutPrefix(value, "git+"); ok {
+					cur.Source = u
+					continue
+				}
 				cur.Servers = append(cur.Servers, value)
+			case "Branch":
+				cur.Branch = value
+			case "Path":
+				cur.Path = strings.Trim(value, "/")
+			case "Disabled":
+				cur.Disabled = true
 			case "SigLevel":
 				cur.SigLevel = strings.Fields(value)
 			}

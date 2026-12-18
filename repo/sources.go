@@ -22,10 +22,12 @@ type Sources struct {
 	keyring   *Keyring
 	refreshed bool
 	Missing   []string
+	ReadOnly  bool
+	bases     map[string]*SourceBase
 }
 
 func NewSources(c *Config) *Sources {
-	return &Sources{Config: c, Fetcher: NewFetcher()}
+	return &Sources{Config: c, Fetcher: NewFetcher(), bases: make(map[string]*SourceBase)}
 }
 
 func (s *Sources) dbPath(name string) string {
@@ -38,9 +40,20 @@ type UpdateResult struct {
 	Err     error
 }
 
+func (s *Sources) binaryRepos() []*Repo {
+	var out []*Repo
+	for _, r := range s.Config.Repos {
+		if !r.IsSource() && !s.ReadOnly {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 func (s *Sources) Update(ctx context.Context) []UpdateResult {
 	var reqs []Request
-	for _, r := range s.Config.Repos {
+	repos := s.binaryRepos()
+	for _, r := range repos {
 		var urls []string
 		for _, srv := range r.Servers {
 			urls = append(urls, strings.TrimSuffix(srv, "/")+"/"+r.Name+".db")
@@ -49,7 +62,7 @@ func (s *Sources) Update(ctx context.Context) []UpdateResult {
 	}
 	errs := s.Fetcher.GetAll(ctx, reqs, s.Config.Parallel)
 	out := make([]UpdateResult, len(reqs))
-	for i, r := range s.Config.Repos {
+	for i, r := range repos {
 		out[i] = UpdateResult{Repo: r.Name}
 		switch {
 		case errs[i] == nil:
@@ -62,7 +75,22 @@ func (s *Sources) Update(ctx context.Context) []UpdateResult {
 			out[i].Err = errs[i]
 		}
 	}
+	for _, r := range s.Config.Repos {
+		if !r.IsSource() {
+			continue
+		}
+		changed, err := s.updateSource(ctx, r)
+		res := UpdateResult{Repo: r.Name, Changed: changed}
+		if err != nil && !errors.Is(err, ErrNotModified) {
+			res.Err = err
+		}
+		out = append(out, res)
+	}
 	return out
+}
+
+func (s *Sources) BinaryCount() int {
+	return len(s.binaryRepos())
 }
 
 func (s *Sources) verifyDB(ctx context.Context, r *Repo) error {
@@ -93,8 +121,15 @@ func (s *Sources) verifyDB(ctx context.Context, r *Repo) error {
 func (s *Sources) Load() error {
 	s.DBs = nil
 	s.Missing = nil
+	s.bases = make(map[string]*SourceBase)
 	for _, r := range s.Config.Repos {
-		db, err := alpm.ReadSyncDB(r.Name, s.dbPath(r.Name))
+		var db *alpm.SyncDB
+		var err error
+		if r.IsSource() {
+			db, err = s.loadSource(r)
+		} else {
+			db, err = alpm.ReadSyncDB(r.Name, s.dbPath(r.Name))
+		}
 		if errors.Is(err, fs.ErrNotExist) {
 			s.Missing = append(s.Missing, r.Name)
 			continue

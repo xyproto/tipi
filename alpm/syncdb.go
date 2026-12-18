@@ -116,6 +116,24 @@ func ReadSyncDB(name, path string) (*SyncDB, error) {
 	return db, nil
 }
 
+func NewSyncDB(name string, pkgs []*Package) *SyncDB {
+	db := &SyncDB{Name: name, byName: make(map[string]*Package), provides: make(map[string][]*Package)}
+	for _, p := range pkgs {
+		if db.byName[p.Name] != nil {
+			continue
+		}
+		p.Repo = name
+		db.packages = append(db.packages, p)
+		db.byName[p.Name] = p
+		for _, prov := range p.Provides {
+			pn := ParseDep(prov).Name
+			db.provides[pn] = append(db.provides[pn], p)
+		}
+	}
+	sort.Slice(db.packages, func(i, j int) bool { return db.packages[i].Name < db.packages[j].Name })
+	return db
+}
+
 func (db *SyncDB) Packages() []*Package { return db.packages }
 
 func (db *SyncDB) Get(name string) *Package { return db.byName[name] }

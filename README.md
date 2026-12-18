@@ -18,8 +18,6 @@ For a static 32-bit build without SSE:
     tipi remove [-s] [--cascade] NAME...
     tipi autoremove                 remove dependencies that nothing needs anymore
     tipi upgrade                    download the databases and upgrade the installed packages
-    tipi distupgrade                upgrade Tiny Hat itself (the base layer, zsync from GitHub); also dist-upgrade
-    tipi distrollback               go back to the Tiny Hat version before the last distupgrade
     tipi clean                      remove cached package files of versions that are not installed
     tipi downgrade NAME=VERSION     from the cache or the Arch archive; the package is then held
     tipi hold|unhold NAME...
@@ -35,7 +33,6 @@ The pacman forms work too: `-S`, `-Sy`, `-Syu`, `-Ss`, `-Si`, `-Sc`, `-U`, `-R`,
 `-Qi`, `-Ql`, `-Qo`, `-Qdt` and `-Qdtt`, and apt's `show`, `dist-upgrade`, `full-upgrade`, `--assume-yes` and `--simulate`.
 
     tipi needs FILE | why NAME | breaks NAME | check | scan
-    tipi zsyncmake FILE [URL] | zsync URL.zsync -i SEED -o OUT
     tipi abisig [--headers] PKGDIR NAME | abidiff OLD.abi NEW.abi   function signature tables
 
 * `-r ROOT` works on another root (the host's configuration, keyring and package cache are used when the root has none)

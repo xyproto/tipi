@@ -50,3 +50,19 @@ func TestCandyBar(t *testing.T) {
 		t.Fatalf("100%%: %q", got)
 	}
 }
+
+func TestOtherMirrors(t *testing.T) {
+	data := "## Norway\n#Server = https://a.example/$repo\n#Server = http://b.example/$repo\nServer = https://c.example/$repo\n#Server = https://d.ru/$repo\n#Server = https://a.example/$repo\n"
+	got := otherMirrors(data, 10)
+	if len(got) != 2 {
+		t.Fatalf("got %v", got)
+	}
+	for _, u := range got {
+		if !strings.HasPrefix(u, "https://") || strings.Contains(u, ".ru/") {
+			t.Fatalf("bad mirror %s", u)
+		}
+	}
+	if len(otherMirrors(data, 1)) != 1 {
+		t.Fatal("limit not applied")
+	}
+}

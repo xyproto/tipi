@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,7 +25,7 @@ func (a *app) host(p string) string {
 func (a *app) mirrorHosts() []string {
 	var out []string
 	for _, r := range a.cfg().Repos {
-		for _, s := range r.Servers {
+		for _, s := range append(append([]string{}, r.Servers...), r.Source) {
 			if u, err := url.Parse(s); err == nil && u.Hostname() != "" && !slices.Contains(out, u.Hostname()) {
 				out = append(out, u.Hostname())
 			}
@@ -233,43 +234,49 @@ func (a *app) rankMirrors() bool {
 		return false
 	}
 	arch := a.cfg().Arch
-	cands := mirrorCandidates(string(data), a.country())
-	fmt.Println(":: Timing the package mirrors...")
 	type timed struct {
 		url   string
 		speed float64
 	}
 	var mu sync.Mutex
 	var results []timed
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
-	client := &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}}
-	for _, c := range cands {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(c string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			u := strings.NewReplacer("$repo", "core", "$arch", arch).Replace(c) + "/core.db"
-			start := time.Now()
-			resp, err := client.Get(u)
-			if err != nil {
-				return
-			}
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				return
-			}
-			n, err := io.Copy(io.Discard, resp.Body)
-			if err != nil || n == 0 {
-				return
-			}
-			mu.Lock()
-			results = append(results, timed{c, float64(n) / time.Since(start).Seconds()})
-			mu.Unlock()
-		}(c)
+	measure := func(cands []string) {
+		sem := make(chan struct{}, 8)
+		var wg sync.WaitGroup
+		client := &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext}}
+		for _, c := range cands {
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(c string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				u := strings.NewReplacer("$repo", "core", "$arch", arch).Replace(c) + "/core.db"
+				start := time.Now()
+				resp, err := client.Get(u)
+				if err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					return
+				}
+				n, err := io.Copy(io.Discard, resp.Body)
+				if err != nil || n == 0 {
+					return
+				}
+				mu.Lock()
+				results = append(results, timed{c, float64(n) / time.Since(start).Seconds()})
+				mu.Unlock()
+			}(c)
+		}
+		wg.Wait()
 	}
-	wg.Wait()
+	fmt.Println(":: Timing the package mirrors...")
+	measure(mirrorCandidates(string(data), a.country()))
+	if len(results) == 0 {
+		fmt.Println(":: No nearby mirror answered, trying mirrors from the whole list...")
+		measure(otherMirrors(string(data), 40))
+	}
 	if len(results) == 0 {
 		fmt.Fprintln(os.Stderr, "tipi: no mirror answered; the mirror list is unchanged")
 		return false
@@ -299,4 +306,24 @@ func (a *app) rankMirrors() bool {
 func (a *app) rankedRecently() bool {
 	fi, err := os.Stat(a.host("/var/lib/tinyhat/mirrors-ranked"))
 	return err == nil && time.Since(fi.ModTime()) < 7*24*time.Hour
+}
+
+func otherMirrors(data string, n int) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for l := range strings.SplitSeq(data, "\n") {
+		key, value, ok := strings.Cut(strings.TrimLeft(strings.TrimSpace(l), "# "), "=")
+		if !ok || strings.TrimSpace(key) != "Server" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		u, err := url.Parse(value)
+		if err != nil || u.Scheme != "https" || strings.HasSuffix(u.Hostname(), ".ru") || seen[value] {
+			continue
+		}
+		seen[value] = true
+		out = append(out, value)
+	}
+	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out[:min(n, len(out))]
 }

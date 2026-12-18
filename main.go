@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,15 +28,15 @@ Packages:
   install NAME|FILE...  install packages (and what they need) from the repositories, or package files;
                         a name with a TINYBUILD in /usr/share/tinyhat/tinybuilds is built from source,
                         alpine/NAME comes from Alpine Linux (also when no repository has NAME),
-                        arch/NAME only from the Arch Linux repositories
+                        arch/NAME only from the Arch Linux repositories, REPO/NAME only from REPO;
+                        packages from a source repository (like main) are built here, as your user,
+                        and then installed as root (tinyhat-root or doas asks for the password)
   remove NAME...        remove packages (-s: also dependencies nothing else needs, --cascade: also what needs them)
   autoremove            remove the dependencies that no installed package needs anymore
-  update                download the repository databases (only those that changed); ranks the mirrors once a week
+  update                download the repository databases (only those that changed), and the package lists of
+                        source repositories (git); ranks the mirrors once a week
   upgrade               upgrade the installed packages (also downloads the databases first), Alpine Linux
-                        packages, and TINYBUILD packages with newer TINYBUILDs
-  distupgrade           upgrade Tiny Hat itself to the latest release (on a Tiny Hat stick), downloading only
-                        what changed; the current version stays for going back (also: dist-upgrade, full-upgrade)
-  distrollback          go back to the Tiny Hat version before the last distupgrade, at the next restart
+                        packages, and TINYBUILD packages with newer TINYBUILDs (also: dist-upgrade, full-upgrade)
   clean                 remove the cached package files of versions that are not installed
   downgrade NAME=VER... install an older version from the cache or the Arch archive, and hold it
   hold NAME... | unhold NAME... | holds
@@ -46,12 +47,16 @@ Packages:
   search WORD...        search TINYBUILDs, the repositories and Alpine Linux
   mirrors               choose the fastest package mirrors (update does this once a week)
   online                tell if the package servers can be reached
+  repos                 list the repositories, and if they are enabled
+  repo enable|disable NAME  turn a repository in /etc/tipi.conf on or off; [main] is the main branch of
+                        Tiny Hat on GitHub, experimental packages built from source (off by default)
   generations           list the transactions that can be rolled back
   rollback [N]          go back to generation N (default: the one before the last)
   recover               undo a transaction that was interrupted
 
 Queries:
   list [-q] | info NAME... (also: show) | files NAME... | owner PATH...
+  outdated [NAME...]    list the installed packages that have newer versions (also: -Qu)
   scan [NAME...]        record the libraries, symbols and interpreters of installed packages
   needs PATH...         what a program or library needs, and where each need resolves
   why NAME|SONAME|PATH  which files use it, and how many symbols
@@ -66,12 +71,10 @@ Queries:
   abidiff OLD NEW       compare two signature tables
 
 Base system:
-  zsyncmake FILE [URL]  write FILE.zsync for diff downloads
-  zsync URL.zsync [-i SEED]... -o OUT   download a file, reusing what SEED files already have
 
 pacman style:
   -S NAME... | -Sy | -Syu | -Ss WORD | -Si NAME | -Sc | -U FILE...
-  -R NAME... | -Rs | -Rns | -Rc | -Q | -Qq | -Qi NAME | -Ql NAME | -Qo PATH | -Qdt | -Qdtt
+  -R NAME... | -Rs | -Rns | -Rc | -Q | -Qq | -Qi NAME | -Ql NAME | -Qo PATH | -Qu | -Qdt | -Qdtt
 
 Options:
   -r ROOT        work on the system in ROOT instead of /
@@ -84,6 +87,14 @@ Options:
   --nodeps       skip dependency resolution (the ABI check still runs)
   --ignore-abi   apply a plan even when the ABI check finds breakage
   --overwrite GLOB  allow overwriting files that belong to no package
+  --repo NAME    use the repository NAME for this command, also when it is disabled, and take the named
+                 packages and the upgrades only from it (also: --repo main,other)
+  --ignore NAME  do not upgrade or install NAME in this command (also: --ignore a,b)
+  --format tsv   tab-separated output for scripts: outdated (name, installed version, new version,
+                 repository, package base, installed size, description) and repos (name, kind, state,
+                 location, revision)
+  --work DIR     where source repositories are checked out and built (default /var/cache/tipi as root,
+                 else ~/.cache/tipi)
   --noscriptlet  do not run install scripts; --nohooks: do not run hooks
   --keep N       generations to keep for rollback (default 10)
 `
@@ -97,6 +108,7 @@ type app struct {
 	asDeps    bool
 	needed    bool
 	refresh   bool
+	reranked  bool
 	repoSrc   *repo.Sources
 	noDeps    bool
 	ignoreABI bool
@@ -114,11 +126,20 @@ type app struct {
 	seeds     []string
 	out       string
 	inSource  bool
+	repos     []string
+	targetsIn bool
+	format    string
+	work      string
+	ignore    []string
+	failed    map[string]bool
+	building  map[string]bool
+	partial   bool
+	nested    bool
 }
 
 func main() {
 	debug.SetMemoryLimit(96 << 20)
-	a := &app{root: "/", keep: 10}
+	a := &app{root: "/", keep: 10, failed: map[string]bool{}, building: map[string]bool{}}
 	var args []string
 	raw := os.Args[1:]
 	need := func(i int) string {
@@ -130,9 +151,30 @@ func main() {
 	if filepath.Base(os.Args[0]) == "apk" {
 		raw = a.apkArgs(raw)
 	}
-	if len(raw) > 0 {
-		if cmd, ok := a.pacmanOp(raw[0], raw[1:]); ok {
-			raw = append([]string{cmd}, raw[1:]...)
+	valued := map[string]bool{"-r": true, "--root": true, "--db": true, "--config": true, "--on": true,
+		"--overwrite": true, "--keep": true, "-i": true, "-o": true, "--repo": true, "--format": true, "--work": true, "--ignore": true}
+	operands := func(from int) []string {
+		var out []string
+		for i := from; i < len(raw); i++ {
+			if valued[raw[i]] {
+				i++
+			} else if !strings.HasPrefix(raw[i], "-") || raw[i] == "-" {
+				out = append(out, raw[i])
+			}
+		}
+		return out
+	}
+	for j := 0; j < len(raw); j++ {
+		if valued[raw[j]] {
+			j++
+			continue
+		}
+		if !strings.HasPrefix(raw[j], "-") || raw[j] == "-" {
+			break
+		}
+		if cmd, ok := a.pacmanOp(raw[j], operands(j+1)); ok {
+			raw = append(append(append([]string{}, raw[:j]...), cmd), raw[j+1:]...)
+			break
 		}
 	}
 	for i := 0; i < len(raw); i++ {
@@ -151,6 +193,30 @@ func main() {
 			i++
 		case "--overwrite":
 			a.overwrite = append(a.overwrite, need(i))
+			i++
+		case "--repo":
+			for n := range strings.SplitSeq(need(i), ",") {
+				if n != "" && !slices.Contains(a.repos, n) {
+					a.repos = append(a.repos, n)
+				}
+			}
+			a.targetsIn = len(a.repos) > 0
+			i++
+		case "--ignore":
+			for n := range strings.SplitSeq(need(i), ",") {
+				if n != "" {
+					a.ignore = append(a.ignore, n)
+				}
+			}
+			i++
+		case "--format":
+			a.format = need(i)
+			if a.format != "tsv" {
+				fail("--format only knows tsv")
+			}
+			i++
+		case "--work":
+			a.work = need(i)
 			i++
 		case "--keep":
 			n, err := strconv.Atoi(need(i))
@@ -211,6 +277,11 @@ func main() {
 		fail("%v", err)
 	}
 	a.root = root
+	if a.work != "" {
+		if a.work, err = filepath.Abs(a.work); err != nil {
+			fail("%v", err)
+		}
+	}
 	if a.dbDir == "" {
 		a.dbDir = depdb.DefaultDir(a.root)
 	}
@@ -220,10 +291,9 @@ func main() {
 	}
 	cmd, rest := args[0], args[1:]
 	switch cmd {
-	case "install", "add", "remove", "rm", "update", "upgrade", "distupgrade", "dist-upgrade", "full-upgrade",
-		"distrollback", "autoremove", "clean", "downgrade", "hold", "unhold", "rollback", "recover", "mirrors", "key":
-		if os.Geteuid() != 0 && a.root == "/" && !a.dryRun {
-			fail("%s changes the system, so it needs root: doas %s %s", cmd, filepath.Base(os.Args[0]), strings.Join(os.Args[1:], " "))
+	case "remove", "rm", "autoremove", "clean", "downgrade", "hold", "unhold", "rollback", "recover", "mirrors", "key", "repo":
+		if !a.canWrite() && !a.dryRun {
+			a.needRoot(cmd)
 		}
 	}
 	var rc int
@@ -256,12 +326,14 @@ func main() {
 		rc = a.removeCmd(rest)
 	case "update":
 		rc = a.updateCmd(rest)
-	case "upgrade":
+	case "upgrade", "dist-upgrade", "full-upgrade":
 		rc = a.upgradeCmd(rest)
-	case "distupgrade", "dist-upgrade", "full-upgrade":
-		rc = a.baseUpgrade()
-	case "distrollback":
-		rc = a.baseRollback()
+	case "outdated":
+		rc = a.outdatedCmd(rest)
+	case "repos":
+		rc = a.reposCmd()
+	case "repo":
+		rc = a.repoCmd(rest)
 	case "autoremove":
 		rc = a.autoremoveCmd()
 	case "orphans":
@@ -288,8 +360,6 @@ func main() {
 		rc = a.recoverCmd()
 	case "build":
 		rc = a.buildCmd(rest)
-	case "zsyncmake":
-		rc = a.zsyncmakeCmd(rest)
 	case "keys":
 		rc = a.keysCmd()
 	case "key":
@@ -300,8 +370,6 @@ func main() {
 		rc = a.abisigCmd(rest)
 	case "abidiff":
 		rc = a.abidiffCmd(rest)
-	case "zsync":
-		rc = a.zsyncCmd(rest)
 	case "version":
 		fmt.Println(version)
 	case "help":
@@ -384,8 +452,12 @@ func (a *app) otherInfo(name string) bool {
 	src := repo.NewSources(c)
 	if src.Load() == nil {
 		if p := src.Get(name); p != nil {
+			from := p.Repo
+			if src.IsSource(p.Repo) {
+				from += " (built from source when installed, not signed: " + c.Repo(p.Repo).Location() + ")"
+			}
 			fields := [][2]string{
-				{"Repository", p.Repo}, {"Name", p.Name}, {"Version", p.Version}, {"Description", p.Desc}, {"URL", p.URL},
+				{"Repository", from}, {"Name", p.Name}, {"Version", p.Version}, {"Description", p.Desc}, {"URL", p.URL},
 				{"Architecture", p.Arch}, {"Licenses", joined(p.Licenses)}, {"Provides", joined(p.Provides)},
 				{"Depends On", joined(p.Depends)}, {"Optional Deps", joined(p.OptDepends)},
 				{"Conflicts With", joined(p.Conflicts)}, {"Replaces", joined(p.Replaces)},

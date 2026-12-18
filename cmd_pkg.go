@@ -42,6 +42,12 @@ func (a *app) cfg() *repo.Config {
 	if err != nil {
 		fail("can not read the configuration: %v", err)
 	}
+	c.WorkDir = a.workDir()
+	if len(a.repos) > 0 {
+		if err := c.Use(a.repos); err != nil {
+			fail("%v", err)
+		}
+	}
 	return c
 }
 
@@ -76,11 +82,26 @@ func mib(n int64) string {
 
 func (a *app) sources(c *repo.Config, update bool) *repo.Sources {
 	src := repo.NewSources(c)
+	src.ReadOnly = !a.canWrite()
 	if err := src.Load(); err != nil {
 		fail("%v", err)
 	}
-	if update || len(src.Missing) > 0 {
-		a.runUpdate(src)
+	missing := slices.ContainsFunc(src.Missing, func(n string) bool { return !src.ReadOnly || src.IsSource(n) })
+	if update || missing {
+		if update {
+			a.runUpdate(src)
+		} else {
+			only := *c
+			only.Repos = nil
+			for _, r := range c.Repos {
+				if slices.Contains(src.Missing, r.Name) {
+					only.Repos = append(only.Repos, r)
+				}
+			}
+			part := repo.NewSources(&only)
+			part.ReadOnly = src.ReadOnly
+			a.runUpdate(part)
+		}
 		if err := src.Load(); err != nil {
 			fail("%v", err)
 		}
@@ -95,7 +116,7 @@ func (a *app) runUpdate(src *repo.Sources) bool {
 	var m *meter
 	if a.bars() {
 		fmt.Println(":: Synchronizing package databases...")
-		m = newMeter(len(src.Config.Repos), 0, a.color())
+		m = newMeter(src.BinaryCount(), 0, a.color())
 		src.Fetcher.Watch = m.Watch
 	}
 	results := src.Update(c)
@@ -103,15 +124,35 @@ func (a *app) runUpdate(src *repo.Sources) bool {
 		m.Close()
 		src.Fetcher.Watch = nil
 	}
+	failed := 0
 	for _, r := range results {
+		if r.Err != nil {
+			failed++
+		}
+	}
+	if len(results) > 0 && failed == len(results) && a.root == "/" && os.Geteuid() == 0 && !a.reranked {
+		a.reranked = true
+		fmt.Println(":: No package mirror could be reached, looking for others...")
+		if a.rankMirrors() {
+			*src = *repo.NewSources(a.cfg())
+			return a.runUpdate(src)
+		}
+	}
+	for _, r := range results {
+		at := ""
+		if rp := src.Config.Repo(r.Repo); rp != nil && rp.IsSource() {
+			if rev := repo.Revision(src.Config.SourceDir(rp)); rev != "" {
+				at = " (" + rev + ")"
+			}
+		}
 		switch {
 		case r.Err != nil:
 			fmt.Fprintf(os.Stderr, "tipi: %s: %v\n", r.Repo, r.Err)
 			ok = false
 		case r.Changed && !a.quiet:
-			fmt.Printf("%s: updated\n", r.Repo)
+			fmt.Printf("%s: updated%s\n", r.Repo, at)
 		case !a.quiet:
-			fmt.Printf("%s: up to date\n", r.Repo)
+			fmt.Printf("%s: up to date%s\n", r.Repo, at)
 		}
 	}
 	if !a.quiet {
@@ -197,7 +238,7 @@ func (a *app) installCmd(args []string) int {
 			names = append(names, strings.TrimPrefix(arg, "arch/"))
 		case strings.HasPrefix(arg, "tinybuild/"):
 			tbs = append(tbs, strings.TrimPrefix(arg, "tinybuild/"))
-		case !a.inSource && a.tinybuildDir(arg) != "" && !a.repoHas(c, arg):
+		case !a.inSource && !a.targetsIn && a.tinybuildDir(arg) != "" && !a.repoHas(c, arg):
 			tbs = append(tbs, arg)
 		default:
 			names = append(names, arg)
@@ -232,9 +273,22 @@ func (a *app) installFromRepos(c *repo.Config, req *solve.Request, names []strin
 	src := a.sources(c, false)
 	var missing []string
 	for _, n := range names {
+		if a.targetsIn && !strings.Contains(n, "/") {
+			t := a.inRepos(src, n)
+			if t == "" {
+				fmt.Fprintf(os.Stderr, "tipi: %s has no package named %s\n", strings.Join(a.repos, ", "), n)
+				return 1
+			}
+			req.Install = append(req.Install, t)
+			continue
+		}
 		if src.Get(n) != nil || len(src.Providers(alpm.ParseDep(n))) > 0 || a.localDB().Get(n) != nil {
 			req.Install = append(req.Install, n)
 			continue
+		}
+		if r, _, ok := strings.Cut(n, "/"); ok && c.Repo(r) == nil && slices.ContainsFunc(c.AllRepos, func(x *repo.Repo) bool { return x.Name == r }) {
+			fmt.Fprintf(os.Stderr, "tipi: the %s repository is disabled (tipi --repo %s install ..., or tipi repo enable %s)\n", r, r, r)
+			return 1
 		}
 		if a.alpineHas(n) {
 			*apks = append(*apks, n)
@@ -259,9 +313,16 @@ func (a *app) installFromRepos(c *repo.Config, req *solve.Request, names []strin
 		return 0
 	}
 	req.Needed = a.needed
-	req.Holds = a.holds(c)
+	req.Prefer, req.Only = a.preference(c)
+	req.Holds = a.holdsFor(c, src, req.Prefer, req.Only)
 	user := a.userHolds()
+	for _, n := range a.ignore {
+		user[n] = true
+	}
 	for _, n := range req.Install {
+		if i := strings.LastIndexByte(n, '/'); i >= 0 {
+			n = n[i+1:]
+		}
 		if req.Holds[n] && !user[n] {
 			delete(req.Holds, n)
 		}
@@ -348,8 +409,27 @@ func (a *app) prepareUpdate() {
 }
 
 func (a *app) updateCmd(args []string) int {
+	c := a.cfg()
+	if !a.canWrite() {
+		for _, r := range c.Repos {
+			if !r.IsSource() && (!a.targetsIn || slices.Contains(a.repos, r.Name)) {
+				a.needRoot("update")
+			}
+		}
+	}
 	a.prepareUpdate()
-	src := repo.NewSources(a.cfg())
+	if a.targetsIn {
+		only := *c
+		only.Repos = nil
+		for _, r := range c.Repos {
+			if slices.Contains(a.repos, r.Name) {
+				only.Repos = append(only.Repos, r)
+			}
+		}
+		c = &only
+	}
+	src := repo.NewSources(c)
+	src.ReadOnly = !a.canWrite()
 	rc := 0
 	if !a.runUpdate(src) {
 		rc = 1
@@ -366,9 +446,21 @@ func (a *app) upgradeCmd(args []string) int {
 	a.prepareUpdate()
 	c := a.cfg()
 	src := a.sources(c, true)
-	req := &solve.Request{Upgrade: true, Install: args, Holds: a.holds(c), HoldPkg: c.HoldPkg, NoDeps: a.noDeps, Force: a.force}
+	req := &solve.Request{Upgrade: true, Install: args, HoldPkg: c.HoldPkg, NoDeps: a.noDeps, Force: a.force}
+	req.Prefer, req.Only = a.preference(c)
+	req.Holds = a.holdsFor(c, src, req.Prefer, req.Only)
+	if a.targetsIn {
+		for i, n := range req.Install {
+			if t := a.inRepos(src, n); t != "" && !strings.Contains(n, "/") {
+				req.Install[i] = t
+			}
+		}
+	}
 	rc := a.execute(c, src, req, "upgrade")
 	if rc != 0 || a.dryRun && len(args) > 0 {
+		return rc
+	}
+	if a.targetsIn {
 		return rc
 	}
 	if len(a.alpineWorld()) > 0 && os.Geteuid() == 0 && !a.dryRun {
@@ -437,9 +529,14 @@ func (a *app) printPlan(plan *solve.Plan, downloads []repo.Download) {
 }
 
 func (a *app) execute(c *repo.Config, src solve.Repos, req *solve.Request, command string) int {
+	yes := a.yes
+	defer func() { a.yes = yes }()
 	for round := 0; ; round++ {
 		rc, again := a.executeOnce(c, src, req, command, round < 4)
 		if !again {
+			if rc == 0 && a.partial {
+				rc = 1
+			}
 			return rc
 		}
 	}
@@ -465,23 +562,53 @@ func (a *app) executeOnce(c *repo.Config, src solve.Repos, req *solve.Request, c
 		fmt.Println("Nothing to do.")
 		return 0, false
 	}
+	sources, _ := src.(*repo.Sources)
 	var fromRepo []*alpm.Package
+	var fromSource []*solve.Item
 	for _, it := range plan.Install {
-		if it.File == nil {
+		switch {
+		case it.File != nil:
+		case sources != nil && sources.IsSource(it.Pkg.Repo):
+			fromSource = append(fromSource, it)
+		default:
 			fromRepo = append(fromRepo, it.Pkg)
 		}
 	}
+	if !a.canWrite() && len(fromSource) == 0 && !a.nested && !a.dryRun {
+		a.needRoot(strings.Fields(command)[0])
+	}
 	var downloads []repo.Download
-	sources, _ := src.(*repo.Sources)
 	if sources != nil {
 		downloads = sources.Plan(fromRepo)
 	}
 	a.printPlan(plan, downloads)
+	a.printSourceNote(c, fromSource)
 	if a.dryRun {
 		return 0, false
 	}
 	if !a.confirm("Go ahead?") {
 		return 1, false
+	}
+	a.yes = true
+	var built map[string]*alpm.PkgFile
+	if len(fromSource) > 0 {
+		again, ok := a.buildSources(c, sources, plan, fromSource, req)
+		if !ok {
+			return 1, false
+		}
+		if again {
+			return 0, true
+		}
+		built = a.builtFiles(c)
+		for _, it := range fromSource {
+			if built[it.Pkg.Name+" "+it.Pkg.Version] == nil {
+				fmt.Fprintf(os.Stderr, "tipi: %s %s was not built\nNothing was changed.\n", it.Pkg.Name, it.Pkg.Version)
+				return 1, false
+			}
+		}
+	}
+	if !a.canWrite() {
+		return a.escalate(c, sources, req, plan), false
 	}
 	if err := a.spaceBefore(c, plan, downloads); err != nil {
 		fmt.Fprintf(os.Stderr, "tipi: %v\nNothing was changed.\n", err)
@@ -531,6 +658,9 @@ func (a *app) executeOnce(c *repo.Config, src solve.Repos, req *solve.Request, c
 		if it.File != nil {
 			files[it.Pkg.Name] = it.File
 		}
+	}
+	for _, it := range fromSource {
+		files[it.Pkg.Name] = built[it.Pkg.Name+" "+it.Pkg.Version]
 	}
 	if is32x86(c.Arch) && !a.inSource {
 		var bad []string
@@ -585,6 +715,7 @@ func (a *app) executeOnce(c *repo.Config, src solve.Repos, req *solve.Request, c
 	for _, r := range plan.Remove {
 		depdb.Remove(a.dbDir, r.Pkg.Name)
 	}
+	a.cleanBuilt(built, fromSource)
 	fmt.Printf("Done in %.1fs. This is generation %d (tipi rollback %d goes back).\n", time.Since(start).Seconds(), g.Number, g.Number-1)
 	return 0, false
 }
@@ -937,6 +1068,7 @@ func (a *app) color() bool {
 
 func (a *app) initPacmanKeys() {
 	if conf, err := os.ReadFile("/etc/tipi.conf"); err == nil {
+		conf = pacmanConf(conf)
 		if old, err := os.ReadFile("/etc/pacman.conf"); err == nil && string(old) != string(conf) {
 			os.WriteFile("/etc/pacman.conf.pacnew", old, 0o644)
 		}
@@ -1008,4 +1140,21 @@ func (a *app) repoHas(c *repo.Config, name string) bool {
 		a.repoSrc = s
 	}
 	return a.repoSrc.Get(name) != nil
+}
+
+func pacmanConf(conf []byte) []byte {
+	conf = withoutTipiRepos(conf)
+	lines := strings.Split(string(conf), "\n")
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "ILoveCandy" {
+			return conf
+		}
+	}
+	for i, l := range lines {
+		if strings.TrimSpace(l) == "[options]" {
+			lines = slices.Insert(lines, i+1, "ILoveCandy")
+			return []byte(strings.Join(lines, "\n"))
+		}
+	}
+	return conf
 }
