@@ -18,7 +18,7 @@ import (
 	"github.com/xyproto/tipi/repo"
 )
 
-const version = "0.4.1"
+const version = "0.4.2"
 
 const usage = `tipi ` + version + `, the Tiny Hat package manager
 
