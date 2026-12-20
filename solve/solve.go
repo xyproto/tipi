@@ -234,7 +234,7 @@ func (s *solver) sysupgrade() {
 	var held, names []string
 	defer func() {
 		if len(held) > 5 {
-			s.plan.Notes = append(s.plan.Notes, fmt.Sprintf("%d held packages have newer versions (%s, ...); tipi holds lists the holds", len(held), strings.Join(names[:3], ", ")))
+			s.plan.Notes = append(s.plan.Notes, fmt.Sprintf("%d held packages have newer versions (%s, ...); run \"tipi holds\" to list them", len(held), strings.Join(names[:3], ", ")))
 			return
 		}
 		s.plan.Notes = append(s.plan.Notes, held...)
